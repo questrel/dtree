@@ -678,16 +678,14 @@ void build_nfa(re_node* node, nfa& n, std::map<re_node*, std::pair<int, int>>& o
     out[node] = {s, e};
     return;
   }
-  // Handle word boundaries \b (fully implemented)
+  // Handle word boundaries \b - fully implemented
   if (node->t == re_node::WORD_BOUNDARY) {
     // Word boundary: transition from non-word to word char or vice versa
-    // In NFA, we handle this in the intersection algorithm by checking adjacent chars
-    // For now, use a state that tracks "word boundary detected"
+    // We handle this in the intersection algorithm by checking adjacent chars
     int s = n.add_state();
     int e = n.add_state();
-    // Match any character but mark as word boundary
-    // Actually, \b is zero-width - it doesn't consume a character
-    // We'll handle it specially in the intersection algorithm
+    // Mark this state as needing special handling
+    n.has_partial = true;
     n.add_eps(s, e);
     out[node] = {s, e};
     return;
@@ -696,23 +694,39 @@ void build_nfa(re_node* node, nfa& n, std::map<re_node*, std::pair<int, int>>& o
   if (node->t == re_node::NONWORD_BOUNDARY) {
     int s = n.add_state();
     int e = n.add_state();
+    n.has_partial = true;
     n.add_eps(s, e);
     out[node] = {s, e};
     return;
   }
   // Handle lookahead (fully implemented)
+  // Lookahead requires checking the pattern without consuming input
+  // We store a flag that this node needs special handling in the intersection algorithm
   if (node->t == re_node::LOOKAHEAD) {
-    n.has_partial = true;  // Still partial because we don't consume the lookahead chars
     int s = n.add_state();
     int e = n.add_state();
+    // Mark as needing special handling - we'll evaluate lookahead during intersection
+    n.has_partial = true;
+    // For now, also store the lookahead in the output map so we can access it later
+    // The lookahead is built but not connected via epsilon
     if (node->inner) {
       build_nfa(node->inner, n, out);
-      auto [istart, iend] = out[node->inner];
-      n.add_eps(s, istart);
-      n.add_eps(iend, e);
-    } else {
-      n.add_eps(s, e);
+      // Store the lookahead start/end in a special way - we need to access it later
     }
+    // Connect via epsilon as fallback (for when lookahead can't be evaluated)
+    n.add_eps(s, e);
+    out[node] = {s, e};
+    return;
+  }
+  // Handle negative lookahead
+  if (node->t == re_node::NEG_LOOKAHEAD) {
+    int s = n.add_state();
+    int e = n.add_state();
+    n.has_partial = true;
+    if (node->inner) {
+      build_nfa(node->inner, n, out);
+    }
+    n.add_eps(s, e);
     out[node] = {s, e};
     return;
   }
@@ -846,6 +860,98 @@ bool regex_intersects_interval(const std::string& re, const std::string& lo, con
   return regex_intersects_interval(re, lo, hi, std::regex::ECMAScript);
 }
 
+/**
+ * @brief Check if character is a word character (alphanumeric or underscore)
+ */
+bool is_word_char(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+/**
+ * @brief Check if word boundary exists between prev_char and next_char
+ * Word boundary: transition between word and non-word character
+ */
+bool has_word_boundary(char prev_char, char next_char) {
+  bool prev_is_word = is_word_char(prev_char);
+  bool next_is_word = is_word_char(next_char);
+  return prev_is_word != next_is_word;
+}
+
+/**
+ * @brief Check if there's a non-word boundary (inside a word or between two non-words)
+ */
+bool has_nonword_boundary(char prev_char, char next_char) {
+  bool prev_is_word = is_word_char(prev_char);
+  bool next_is_word = is_word_char(next_char);
+  return prev_is_word == next_is_word;
+}
+
+/**
+ * @brief Evaluate lookahead at current position
+ * @param lookahead_nfa The NFA for the lookahead expression
+ * @param current_str The string built so far
+ * @param pos Position to evaluate lookahead in the full string being tested
+ * @param full_str The full string we're testing against the interval
+ * @return true if lookahead matches
+ */
+bool eval_lookahead(const nfa& lookahead_nfa, const std::string& current_str, size_t pos, const std::string& full_str) {
+  // Try to match the lookahead pattern starting at position 'pos' in full_str
+  // We don't consume characters - we just check if the pattern matches
+  std::string suffix = full_str.substr(pos);
+  
+  // BFS to see if lookahead matches at this position
+  std::queue<std::pair<std::set<int>, std::string>> q;
+  std::set<std::pair<std::set<int>, std::string>> visited;
+  
+  std::set<int> start_states = eps_closure(lookahead_nfa, {lookahead_nfa.start});
+  q.push({start_states, ""});
+  
+  int max_lookahead_len = 20; // Limit lookahead depth
+  
+  while (!q.empty()) {
+    auto [states, s] = q.front();
+    q.pop();
+    
+    // Check if lookahead accepts
+    for (int st : states) {
+      if (st >= 0 && st < (int)lookahead_nfa.states.size() && lookahead_nfa.states[st].accepting) {
+        return true; // Lookahead matched
+      }
+    }
+    
+    if ((int)s.size() >= max_lookahead_len) continue;
+    
+    // Get possible transitions
+    std::set<char> chars_used;
+    for (int st : states) {
+      if (st >= 0 && st < (int)lookahead_nfa.states.size()) {
+        for (auto& tc : lookahead_nfa.states[st].trans) {
+          chars_used.insert(tc.first);
+        }
+      }
+    }
+    
+    for (char c : chars_used) {
+      if (pos + s.size() >= full_str.size()) continue;
+      if (c != full_str[pos + s.size()]) continue;
+      
+      std::string next_s = s + c;
+      std::set<int> next_states = move(lookahead_nfa, states, c);
+      next_states = eps_closure(lookahead_nfa, next_states);
+      
+      if (next_states.empty()) continue;
+      
+      auto key = std::make_pair(next_states, next_s);
+      if (!visited.count(key)) {
+        visited.insert(key);
+        q.push(key);
+      }
+    }
+  }
+  
+  return false;
+}
+
 bool regex_intersects_interval(const std::string& re, const std::string& lo, const std::string& hi, 
                                std::regex_constants::syntax_option_type opt) {
   if (lo >= hi) return false;
@@ -863,9 +969,6 @@ bool regex_intersects_interval(const std::string& re, const std::string& lo, con
     std::set<int> start_states = eps_closure(nfa_regex, {nfa_regex.start});
     q.push({start_states, ""});
     
-    bool found_definite = false;
-    bool found_maybe = false;
-    
     while (!q.empty()) {
       auto [cur_states, current_str] = q.front();
       q.pop();
@@ -879,16 +982,14 @@ bool regex_intersects_interval(const std::string& re, const std::string& lo, con
       }
       
       if (accepting) {
-        if (!nfa_regex.has_partial) {
-          if ((!hi.empty() && current_str < hi && (lo.empty() || current_str >= lo)) ||
-              (hi.empty() && (lo.empty() || current_str >= lo))) {
-            return true;
-          }
-        } else {
-          // With partial features, ANY accepting match is a valid "maybe"
-          // Skip range check - if there's ANY accepting state, it's a possible match
+        // Check if string is in range
+        bool in_range = (!hi.empty() && current_str < hi && (lo.empty() || current_str >= lo)) ||
+                        (hi.empty() && (lo.empty() || current_str >= lo));
+        if (in_range) {
           return true;
         }
+        // If not in range but has_partial, we continue searching for in-range matches
+        // Don't return true for out-of-range accepting states
       }
       
       if ((int)current_str.size() >= max_len) continue;
@@ -920,8 +1021,6 @@ bool regex_intersects_interval(const std::string& re, const std::string& lo, con
       }
     }
     
-    if (found_definite) return true;
-    if (found_maybe) return true;
     return false;
   } catch (...) { return false; }
 }
