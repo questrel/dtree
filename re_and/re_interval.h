@@ -28,6 +28,7 @@
 #include <regex>
 #include <cctype>
 #include <iostream>
+#include <optional>
 
 namespace qtl {
 
@@ -514,6 +515,12 @@ struct nfa {
   bool has_start_anchor = false;  // true if NFA has ^ anchor
   bool has_end_anchor = false;    // true if NFA has $ anchor
   
+  // Lookahead info - for checking lookahead assertions during intersection
+  re_node* lookahead_node = nullptr; // parse tree node for positive lookahead
+  re_node* neg_lookahead_node = nullptr; // parse tree node for negative lookahead
+  bool has_lookahead = false;       // true if regex has positive lookahead
+  bool has_neg_lookahead = false;   // true if regex has negative lookahead
+  
   // Lookbehind info - for checking lookbehind assertions during intersection
   re_node* lookbehind_node = nullptr; // parse tree node for positive lookbehind
   bool has_lookbehind = false;    // true if regex has positive lookbehind
@@ -617,6 +624,7 @@ void build_nfa(re_node* node, nfa& n, std::map<re_node*, std::pair<int, int>>& o
     } else {
       for (char c = 33; c <= 126; ++c) n.add_trans(s, c, e);
     }
+    n.set_accepting(e);
     out[node] = {s, e};
     return;
   }
@@ -980,6 +988,27 @@ nfa regex_to_nfa(const std::string& re, std::regex_constants::syntax_option_type
   };
   scan_lookbehind(n.parse_tree);
   
+  // Scan for lookahead
+  std::function<void(re_node*)> scan_lookahead = [&](re_node* node) {
+    if (!node) return;
+    scan_lookahead(node->left);
+    scan_lookahead(node->right);
+    scan_lookahead(node->inner);
+    if (node->t == re_node::LOOKAHEAD) {
+      n.has_lookahead = true;
+      if (!n.lookahead_node) {
+        n.lookahead_node = node->inner;
+      }
+    }
+    if (node->t == re_node::NEG_LOOKAHEAD) {
+      n.has_neg_lookahead = true;
+      if (!n.neg_lookahead_node) {
+        n.neg_lookahead_node = node->inner;
+      }
+    }
+  };
+  scan_lookahead(n.parse_tree);
+  
   // Scan for backreferences
   std::function<void(re_node*)> scan_captures = [&](re_node* node) {
     if (!node) return;
@@ -1021,12 +1050,13 @@ bool prefix_in_range(const std::string& prefix, const std::string& lo, const std
  * @param opt Syntax option (default: ECMAScript)
  * @param lo Lower bound of interval (inclusive)
  * @param hi Upper bound of interval (exclusive)
- * @return true if there exists a string in the intersection
+ * @return true if there exists a string in the intersection, false if no intersection,
+ *         std::nullopt if uncertain (partial implementation)
  */
-bool regex_intersects_interval(const std::string& re, const std::string& lo, const std::string& hi, 
+std::optional<bool> regex_intersects_interval(const std::string& re, const std::string& lo, const std::string& hi, 
                                std::regex_constants::syntax_option_type opt);
 
-bool regex_intersects_interval(const std::string& re, const std::string& lo, const std::string& hi) {
+inline std::optional<bool> regex_intersects_interval(const std::string& re, const std::string& lo, const std::string& hi) {
   return regex_intersects_interval(re, lo, hi, std::regex::ECMAScript);
 }
 
@@ -1088,6 +1118,77 @@ bool eval_lookbehind(const nfa& lookbehind_nfa, const std::string& prefix, bool 
       std::string next_s = s + c;
       std::set<int> next_states = move(lookbehind_nfa, states, c);
       next_states = eps_closure(lookbehind_nfa, next_states);
+      
+      if (next_states.empty()) continue;
+      
+      auto key = std::make_pair(next_states, next_s);
+      if (!visited.count(key)) {
+        visited.insert(key);
+        q.push(key);
+      }
+    }
+  }
+  
+  return negative;
+}
+
+/**
+ * @brief Evaluate lookahead at current position
+ * @param lookahead_nfa The NFA for the lookahead expression
+ * @param suffix The suffix string after current position (to test against lookahead)
+ * @param negative If true, this is a negative lookahead (?!...)
+ * @return true if lookahead passes
+ */
+bool eval_lookahead(const nfa& lookahead_nfa, const std::string& suffix, bool negative) {
+  // For negative lookahead with empty suffix: nothing after current position = PASS (usually)
+  // For positive lookahead with empty suffix: nothing to match = FAIL
+  if (suffix.empty()) {
+    return negative;  // negative=true returns true (pass), negative=false returns false (fail)
+  }
+  
+  std::queue<std::pair<std::set<int>, std::string>> q;
+  std::set<std::pair<std::set<int>, std::string>> visited;
+  
+  std::set<int> start_states = eps_closure(lookahead_nfa, {lookahead_nfa.start});
+  q.push({start_states, ""});
+  
+  while (!q.empty()) {
+    auto [states, s] = q.front();
+    q.pop();
+    
+    bool accepting = false;
+    for (int st : states) {
+      if (st >= 0 && st < (int)lookahead_nfa.states.size() && lookahead_nfa.states[st].accepting) {
+        accepting = true;
+        break;
+      }
+    }
+    
+    // If the lookahead pattern accepts this suffix, then:
+    // - Positive lookahead: passes (returns true)
+    // - Negative lookahead: fails (returns false)
+    if (accepting && s == suffix) {
+      return !negative;
+    }
+    
+    if ((int)s.size() >= (int)suffix.size()) continue;
+    
+    std::set<char> chars_used;
+    for (int st : states) {
+      if (st >= 0 && st < (int)lookahead_nfa.states.size()) {
+        for (auto& tc : lookahead_nfa.states[st].trans) {
+          chars_used.insert(tc.first);
+        }
+      }
+    }
+    
+    for (char c : chars_used) {
+      if (s.size() < suffix.size() && c != suffix[s.size()]) continue;
+      if (s.size() >= suffix.size()) continue;
+      
+      std::string next_s = s + c;
+      std::set<int> next_states = move(lookahead_nfa, states, c);
+      next_states = eps_closure(lookahead_nfa, next_states);
       
       if (next_states.empty()) continue;
       
@@ -1194,7 +1295,7 @@ bool eval_lookahead(const nfa& lookahead_nfa, const std::string& current_str, si
   return false;
 }
 
-bool regex_intersects_interval(const std::string& re, const std::string& lo, const std::string& hi, 
+std::optional<bool> regex_intersects_interval(const std::string& re, const std::string& lo, const std::string& hi, 
                                std::regex_constants::syntax_option_type opt) {
   if (lo >= hi) return false;
   if (re.empty()) return false;
@@ -1216,6 +1317,32 @@ bool regex_intersects_interval(const std::string& re, const std::string& lo, con
         lookbehind_nfa.start = start;
         lookbehind_nfa.set_accepting(accept);
         has_valid_lookbehind = true;
+      }
+    }
+    
+    // Build lookahead NFA if needed
+    nfa lookahead_nfa;
+    nfa neg_lookahead_nfa;
+    bool has_valid_lookahead = false;
+    bool has_valid_neg_lookahead = false;
+    if (nfa_regex.has_lookahead && nfa_regex.lookahead_node) {
+      std::map<re_node*, std::pair<int, int>> la_out;
+      build_nfa(nfa_regex.lookahead_node, lookahead_nfa, la_out);
+      if (!la_out.empty()) {
+        auto [start, accept] = la_out[nfa_regex.lookahead_node];
+        lookahead_nfa.start = start;
+        lookahead_nfa.set_accepting(accept);
+        has_valid_lookahead = true;
+      }
+    }
+    if (nfa_regex.has_neg_lookahead && nfa_regex.neg_lookahead_node) {
+      std::map<re_node*, std::pair<int, int>> la_out;
+      build_nfa(nfa_regex.neg_lookahead_node, neg_lookahead_nfa, la_out);
+      if (!la_out.empty()) {
+        auto [start, accept] = la_out[nfa_regex.neg_lookahead_node];
+        neg_lookahead_nfa.start = start;
+        neg_lookahead_nfa.set_accepting(accept);
+        has_valid_neg_lookahead = true;
       }
     }
     
@@ -1278,29 +1405,69 @@ bool regex_intersects_interval(const std::string& re, const std::string& lo, con
               if (!nlb_passed) {
                 // neg lookbehind failed, don't accept
               } else {
+                // Lookbehind passed - check lookahead
+                if (nfa_regex.has_lookahead && has_valid_lookahead) {
+                  // Positive lookahead - can't verify without full string
+                  return std::nullopt;
+                }
+                if (nfa_regex.has_neg_lookahead && has_valid_neg_lookahead) {
+                  // Negative lookahead - we can verify! Check if what follows doesn't match
+                  // The suffix after current position would need to NOT match the lookahead pattern
+                  // But we don't have the full string - only have current_str which is the match so far
+                  // We can't verify what follows without the full string, so return maybe
+                  return std::nullopt;
+                }
+                return true;
+              }
+            } else if (nfa_regex.has_lookbehind && has_valid_lookbehind) {
+              // Positive lookbehind - can't fully verify
+              std::string lb_prefix = current_str.empty() ? "" : current_str.substr(0, current_str.size() - 1);
+              bool lb_passed = eval_lookbehind(lookbehind_nfa, lb_prefix, false);
+              if (!lb_passed) {
+                // positive lookbehind failed, don't accept
+              } else {
+                if (nfa_regex.has_lookahead && has_valid_lookahead) {
+                  return std::nullopt;
+                }
+                if (nfa_regex.has_neg_lookahead && has_valid_neg_lookahead) {
+                  return std::nullopt;
+                }
                 return true;
               }
             } else {
+              // No lookbehind, check lookahead only
+              if (nfa_regex.has_lookahead && has_valid_lookahead) {
+                // Positive lookahead - can't verify without full string
+                return std::nullopt;
+              }
+              if (nfa_regex.has_neg_lookahead && has_valid_neg_lookahead) {
+                // Negative lookahead - can't verify without full string (what comes after?)
+                return std::nullopt;
+              }
               return true;
             }
           }
           } else if (nfa_regex.has_partial) {
-            // With partial features (like backreference, lookbehind), check if there's a possible match
+            // With partial features (like backreference, lookbehind, lookahead), check if there's a possible match
             // We can't be certain the regex fully matched due to un-implemented features
             // but it's possible. First check lookbehind constraints if present.
             bool can_accept = true;
-            // Use pre-built lookbehind NFA
+            // Check lookbehind
             if (nfa_regex.has_lookbehind && has_valid_lookbehind) {
               std::string lb_prefix = current_str.empty() ? "" : current_str.substr(0, current_str.size() - 1);
               bool lb_result = eval_lookbehind(lookbehind_nfa, lb_prefix, false);
-              can_accept = lb_result;
+              can_accept = can_accept && lb_result;
             }
             if (nfa_regex.has_neg_lookbehind && has_valid_lookbehind) {
-              // Check negative lookbehind properly
               std::string lb_prefix = current_str.empty() ? "" : current_str.substr(0, current_str.size() - 1);
               can_accept = can_accept && eval_lookbehind(lookbehind_nfa, lb_prefix, true);
             }
-            if (can_accept && (!has_start_anchor_in_states || at_position_0)) {
+            // Check lookahead - returns nullopt (uncertain) if lookahead is present
+            if (nfa_regex.has_lookahead || nfa_regex.has_neg_lookahead) {
+              if (can_accept && (!has_start_anchor_in_states || at_position_0)) {
+                return std::nullopt;
+              }
+            } else if (can_accept && (!has_start_anchor_in_states || at_position_0)) {
               return true;
             }
           }

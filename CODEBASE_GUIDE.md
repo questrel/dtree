@@ -209,9 +209,63 @@ maximum uncertainty about the actual value. Conversely, a useful filter (`x == 5
 a small solution set — "mostly false" for arbitrary `x` — but when it fires, it tells
 you exactly what `x` is.
 
+**`kleen` ↔ `interval` bidirectional conversion** (`interval.h` lines 419–442):
+`basic_interval` has implicit two-way conversion with the `kleen` enum:
+
+- `basic_interval(const kleen &k)` — promotes kleen to interval:
+  `kleen::F` → point interval at 0; `kleen::U` → null interval; `kleen::T` → universal
+  (default state, l == u == ∞ pole)
+- `operator kleen()` — demotes interval to kleen:
+  `l() != u()` (non-point) → `U`; `l() == u()` and `l().is_pole()` (point at ∞) → `T`;
+  `l() == u()` not a pole (degenerate point) → `F`
+
+This makes `kleen` and `interval` interchangeable wherever the compiler permits implicit
+conversion. The comparison operators on `basic_interval` (`<`, `==`, `<=`, etc.,
+`interval.h` lines 517–558) return `kleen` (enum) directly using endpoint comparisons,
+not subtraction. When used inside `eval()` dispatch — where the return type is
+`operand_t = interval` — the `kleen` result implicitly promotes back to `interval` via
+the constructor above.
+
+**Three evaluation phases** (parse → eval → pruning):
+
+1. **Parse** (`expr.h`): builds the expression AST. Chained comparisons like
+   `a < x < b` are folded to an `interval` node at parse time by `make_cmp_interval`.
+2. **Eval** (`tree.h`, op dispatch via `OP_TABLE`): each node returns `operand_t =
+   interval`. Comparison nodes (`Xin2` macro, tree.h line 455) compute
+   `interval op interval → kleen`, then the `kleen` implicitly converts back to
+   `interval` for the `operand_t` return. Arithmetic and logical nodes operate on
+   intervals directly.
+3. **Pruning** (`store.h`): `optexpr::admits(v)` (tree.h line 954) calls
+   `eval({}, v)` returning `interval`, then the return converts to `kleen` via
+   `operator kleen()`. `pathspec::satisfies(r)` (store.h lines 607, 3121) calls
+   `admits()` and combines results. Tree iterators skip nodes where
+   `satisfies() == kleen::F`.
+
 ### `path` (store.h ~line 564)
 `vector<interval<lex::scalar>>` — position in the lattice. Each element is a
 coordinate range in one dimension.
+
+**Column elision** (`NOELIDECOLUMN`, store.h line 355): as the trie deepens, some
+dimensions become "point" intervals — a single determined value encoded in the path
+itself. Rows stored at such a node need not repeat that column value; it is already
+known from the path. Four operators implement this compress/expand system:
+
+- `row + path` — expand: reconstruct full row by inserting point values from the path
+  into an elided row (non-point positions are filled from the elided row in order)
+- `row % path` — compress: produce an elided row by dropping point-interval columns
+- `int + path` — physical index: map logical column index (counting non-point columns)
+  to its physical position in the full path
+- `int % path` — elided index: given a physical position, return its index in the
+  elided row (subtracting the count of point intervals before it)
+
+At split time (store.h lines 2578–2586), when a new boundary makes a column into a
+point, the elision code erases that column from all stored rows at the node being split.
+
+**Current status: disabled.** `#define NOELIDECOLUMN` at store.h:355 makes all four
+operators identities (return their input unchanged) and skips the split-time erasure.
+The code is structurally complete. No reason for disabling is recorded in comments.
+Enabling would reduce storage at deep trie nodes but would need careful testing against
+the dedup and lattice-sharing machinery.
 
 ### `path::requirements` (store.h ~line 771)
 `tuple<row prefix, optexpr expr>`. The active filter on a query.

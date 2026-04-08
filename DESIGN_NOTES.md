@@ -517,6 +517,80 @@ self-terminating, hierarchically terminated) was chosen partly with this in mind
 prefix sharing is well-defined because the encoding is order-preserving and
 byte-comparable.
 
+**Connection to column elision (§33)**: both optimisations exploit the same principle —
+the trie path encodes constraints, so stored values need not repeat what the path already
+says. They operate at different granularities across a compression spectrum:
+
+| Path constraint on a column | Optimisation |
+|---|---|
+| Point interval (fully determined) | Column elision — drop the column entirely |
+| Narrow interval (bounds share prefix) | Prefix compression — store only the diverging suffix |
+| Wide interval | No compression — store the full value |
+
+The point case is the zero-suffix limit of prefix compression: `common_prefix(lo, hi) = lo`
+and the suffix is empty. This means `prefixed_string` generalises both optimisations into
+one mechanism.
+
+**Implementation path**: implement `prefixed_string` first (general case); column elision
+falls out as the degenerate case where the stored suffix is empty. The explicit
+`NOELIDECOLUMN` machinery in store.h would become obsolete — `prefixed_string` handles the
+full spectrum uniformly. See §33 for the shared-node correctness consideration.
+
+### `prefixed_string` design
+
+**Stored representation**: only the suffix — bytes after `common_prefix(lo.value(),
+hi.value())` for the column's path interval. The prefix is derived from the path at
+read time and is not stored.
+
+```cpp
+class prefixed_string {
+    lex::scalar _suffix;   // stored; prefix comes from path context at read time
+public:
+    // Compress: strip the common prefix
+    static prefixed_string from(const lex::scalar& val, const lex::scalar& prefix);
+    // Expand: reconstruct full value
+    lex::scalar full(const lex::scalar& prefix) const;  // prefix + _suffix
+    // Compare within same node — prefix cancels, compare suffixes directly
+    auto operator<=>(const prefixed_string&) const = default;
+    bool empty() const;   // true for point-interval case (elided column)
+};
+
+// Prefix for column i from path: common_prefix(p[i].l().value(), p[i].u().value())
+// For a point interval this equals lo itself; suffix is empty → column elision
+lex::scalar node_prefix(const path& p, int i);
+```
+
+**Key performance property**: two `prefixed_string` values at the same node can be
+compared by comparing only their suffixes — the shared prefix cancels. No
+materialization needed for comparison or sort. This is the main performance gain beyond
+storage reduction.
+
+**Correctness with `lex::scalar` encoding**: the encoding is `memcmp`-ordered,
+self-terminating, and hierarchically terminated. The byte prefix of a valid encoded
+string is valid as a prefix; appending a valid suffix produces a valid encoded string.
+Prefix sharing is well-defined because the encoding is order-preserving — every value
+`v` in `[lo, hi)` must share `common_prefix(lo, hi)` (any byte difference at that
+position would place `v` outside the interval).
+
+**Integration with store.h**: the four `NOELIDECOLUMN` operators are replaced by one
+compress/expand pair using `node_prefix`:
+
+```
+row % path  →  compress: prefixed_string::from(v[i], node_prefix(p, i)) per column
+row + path  →  expand:   ps[i].full(node_prefix(p, i)) per column
+```
+
+The integer index operators (`int + path`, `int % path`) become unnecessary — there
+are no missing columns, only shorter ones.
+
+**Two-layer integration model** (least invasive): store `vector<prefixed_string>` at
+trie nodes; expand to `vector<lex::scalar>` (full row) at the iterator boundary where
+the path is always available. Calling code above the iterator sees only full rows.
+
+**`prefix_len` caching**: `common_prefix_len(lo, hi)` is constant between splits for
+a given node. Caching it as a field in `splits` (one value per column) avoids
+recomputing on every row read, paying for itself quickly on deep tries.
+
 ---
 
 ## 15. Intervals on the projective real line with ±ε boundaries
@@ -844,3 +918,421 @@ conditions are reached sooner.
 
 Tight queries that resolve to T or F at high levels see little benefit from
 parallelism; the gain is real for broad queries over large datasets.
+
+---
+
+## 32. `kleen` ↔ `interval` interconversion — the evaluation glue
+
+The `kleen` C++ enum (`{F, U, T, N}`) and `basic_interval<S>` are **bidirectionally
+interconvertible** via implicit conversion:
+
+```cpp
+// interval.h line 419
+basic_interval(const kleen &k);  // kleen → interval
+
+// interval.h line 432
+operator kleen() const;          // interval → kleen
+```
+
+The `operator kleen()` mapping encodes the three-valued semantics directly:
+
+```
+l() != u()            →  kleen::U  (non-point interval = some values in, some out)
+l() == u() && l().is_pole()  →  kleen::T  (point at ∞ = universal interval = always true)
+l() == u() && !l().is_pole() →  kleen::F  (degenerate point at finite value = false/empty)
+```
+
+The reverse constructor maps:
+```
+kleen::F  →  point interval at 0  (non-pole finite point → converts back to F)
+kleen::U  →  null interval        (null → l() != u() → converts back to U)
+kleen::T  →  universal interval   (default state, l == u == ∞ pole → converts back to T)
+```
+
+### Why eval() uses `operand_t = interval`, not `kleen`
+
+Every node in the expression tree (tree.h) evaluates to `operand_t = interval`. This is
+deliberate: logical operators (`&&`, `||`, `!`) compose their operands using interval set
+operations (intersection, union, complement), which require intervals as inputs. If
+intermediate comparison results were `kleen` enums, they would need to be expanded back
+to intervals for logical composition. Keeping `operand_t = interval` throughout avoids
+that round-trip.
+
+The `Xin2` macro (tree.h line 455) shows how comparisons fit into this:
+
+```cpp
+#define Xin2(n,o)  T(n,o, return ((operand_t)(v[0]) o (operand_t)(v[1])); )
+```
+
+`interval op interval` calls, e.g., `interval::operator<` which returns `kleen`.
+The function's declared return type is `operand_t = interval`, so the compiler applies
+`basic_interval(kleen)` implicitly. The `kleen` value is immediately re-wrapped into
+an interval that can then be combined with `&&` or `||`.
+
+The comparison operators use **direct endpoint comparison**, not subtraction:
+- `<`: T if hi_self ≤ lo_other; F if lo_self ≥ hi_other; else U
+- `==`: T only for identical point intervals; F if intervals are strictly ordered; else U
+- others derived from `<` and `==`
+
+### The "observe" step — admits() and satisfies()
+
+At the store/traversal boundary the interval result must collapse to a three-way pruning
+decision. This happens in:
+
+- `optexpr::admits(v)` (tree.h line 954): calls `eval({}, v)` → `interval`, returned as
+  `kleen` via `operator kleen()` in the return statement.
+- `pathspec::satisfies(r)` (store.h lines 607, 3121): calls `admits()` on path prefix and
+  full expression, combines with `&`, returns `kleen`.
+- Tree iterators (store.h lines 1699–1775, 3201): `while (path.satisfies(req) == kleen::F) ++it`
+
+There is no third phase beyond these two. `admits()` is the first-pass prefix check;
+`satisfies()` is the full check. The iterator loop is the only caller.
+
+### Summary
+
+```
+Parse:    expr AST built; a<x<b folded to interval node
+Eval:     every node → operand_t = interval
+          comparison: interval op interval → kleen → interval (implicit via ctor)
+          logical:    interval & interval → interval  (set intersection)
+Prune:    admits()/satisfies() → interval.operator kleen() → kleen enum
+          iterator: skip on F, recurse on U, accept on T
+```
+
+The bidirectional conversion is the glue. `kleen` the enum and `interval` are two views
+of the same abstract three-valued value; the conversion makes them interchangeable at
+the type boundaries where the compiler needs one specific form.
+
+---
+
+## 33. Column elision — disabled storage optimisation (`NOELIDECOLUMN`)
+
+### The idea
+
+As the trie deepens, split boundaries narrow each dimension's interval. When a
+dimension's interval becomes a "point" — a single determined value — that value is
+fully encoded in the path itself. Rows stored at nodes below that split need not
+repeat the column: the path already tells you what it is.
+
+Column elision removes such columns from stored row data, reducing per-row storage
+proportional to how many dimensions have become point intervals along the current path.
+
+### The four operators (store.h lines 894–966)
+
+```
+row + path   →  expand:  insert point values from path into elided row → full row
+row % path   →  compress: drop point columns from full row → elided row
+int + path   →  physical index: logical non-point column index → position in full path
+int % path   →  elided index: physical path position → index in elided row
+```
+
+`+` and `%` are inverses: `(v % p) + p == v` for a full row `v` and path `p`.
+The index operators handle the position arithmetic caused by the "holes" left by elision.
+
+### At split time (store.h lines 2578–2586)
+
+When a split boundary `b` is inserted at column `i` and `p[i].l() == b` (the column
+becomes a point at this node), the elision code computes `n = i % p` and erases
+`row[n]` from all rows being assigned to the split children. This is the compress step
+applied inline during database cracking.
+
+### Current status: disabled
+
+`#define NOELIDECOLUMN` at store.h:355 makes all four operators return their input
+unchanged and skips the split-time erasure. The conditional is `#ifndef NOELIDECOLUMN`
+throughout.
+
+**The implementation is structurally complete.** The reason it is disabled is not
+recorded anywhere in comments or git messages visible in the current branch. Possible
+reasons:
+
+- Not yet tested against the dedup/lattice-sharing machinery: rows at a shared node are
+  reachable from multiple paths; if those paths have different point intervals at the
+  same position, the elided representation would differ per path — this is a potential
+  correctness issue.
+- The optimisation may not be worth the complexity until the lattice is larger or the
+  storage layer is under real memory pressure.
+
+### Shared-node correctness
+
+A vertex shared by multiple paths (via `shared_ptr`) may have different point-interval
+profiles per incoming path. Binary elision (drop column / keep column) is unsafe here
+because the same stored row must serve all incoming paths — a column that is a point
+on one path may not be on another.
+
+The safe rule is: elide only columns that are points on *every* incoming path
+(intersection of point sets). Or conservatively: do not elide at shared nodes at all.
+
+### Connection to prefix compression (§14d) and implementation path
+
+Column elision and prefix compression (§14d) are the same idea at different granularities:
+
+| Path constraint | Compression |
+|---|---|
+| Point interval | Elision — 0 bytes stored |
+| Narrow interval (bounds share prefix) | Prefix compression — store diverging suffix only |
+| Wide interval | No compression — store full value |
+
+A point interval is the zero-suffix limit of prefix compression (`common_prefix(lo, hi)
+= lo`; the suffix is empty). This means a `prefixed_string` type (§14d) would subsume
+column elision as a special case.
+
+**Recommended implementation order:**
+
+1. Implement `prefixed_string` — the general mechanism. For each non-point column,
+   store only the suffix after `common_prefix(lo, hi)` of the path's interval bounds.
+   For point columns the suffix is empty, so elision falls out automatically.
+2. Apply `prefixed_string` as the column value type in rows stored at trie nodes.
+3. Retire `NOELIDECOLUMN` and the four explicit operators — `prefixed_string` handles
+   the full spectrum and the shared-node case naturally (each path decodes using its
+   own bounds; the stored suffix is valid for all paths whose bounds contain it).
+
+**Why `prefixed_string` resolves the shared-node problem that blocks binary elision:**
+Binary elision is path-specific in both storage and interpretation — a column is
+either present or absent in the stored row, and the choice must be consistent across
+all paths to a shared node. `prefixed_string` separates these concerns: the
+*representation* (the stored suffix bytes) is path-agnostic; the *interpretation*
+(prepend `common_prefix(lo, hi)` for the current path) is path-specific and happens
+at read time. A suffix that is empty for a narrow path (point interval, fully
+determined) is still a valid zero-length suffix for a wider path — no inconsistency.
+The stored data is the same; each path reads it through its own lens.
+
+This reverses the current code order (elision coded first, prefix compression never
+started), but the general mechanism subsumes the special case rather than requiring a
+separate `#ifdef` toggle.
+
+### Column index implication
+
+If elision is enabled, `1_column`, `2_column`, etc. must be interpreted as logical
+indices (counting non-point columns) not physical indices. The `int + path` operator
+provides this mapping. Currently all column-index code uses physical indices because
+elision is off.
+
+### Highest-value elision target: the table-name column
+
+SQL tables are namespaced by storing the table name as the literal first column value
+of every row (see CODEBASE_GUIDE.md `### store`). In any single-table query, column 0
+is always a point interval — the predicate pins the table name exactly. This means
+every trie node below depth 0 carries a redundant first column in every stored row.
+
+Column elision (or `prefixed_string`) would strip this from every stored row in
+single-table queries — the most common case. The benefit is immediate and proportional
+to the table name length, requiring no deep trie structure to realise. This is the
+strongest concrete motivation for enabling the feature.
+
+---
+
+## 34. `kleen::N` — the fourth value
+
+The `kleen` enum is defined as `{F=0, U=1, T=2, N=3}`. However, `basic_interval::operator
+kleen()` only returns F, U, or T — never N. No path through the interval-to-kleen
+conversion produces N.
+
+N is the natural candidate for **SQL NULL semantics** — a missing value that is distinct
+from U (unknown but present). In standard SQL three-valued logic, NULL propagates
+differently from UNKNOWN in some contexts (e.g. `NULL = NULL` is NULL, not TRUE).
+
+**Current status**: unknown whether N is intentional future work, vestigial from an
+earlier design, or reserved. No code that produces or consumes N has been found outside
+the enum definition itself. Before implementing SQL NULL handling, clarify: should NULL
+be represented as `kleen::N` at the C++ level, or as a sentinel interval value, or
+handled entirely at the SQL parsing layer?
+
+---
+
+## 35. `cachevalue` — disabled eval caching
+
+In `tree.h`, the `operation::eval()` method contains:
+
+```cpp
+if (auto t = (*optable.at(o).eval)(*this, v, s_...); t.is_null()) {
+    return t;
+} else {
+    //cachevalue = t;   // ← disabled
+    return t;
+}
+```
+
+The infrastructure for caching the result of evaluating an expression node is present
+but the write is commented out. The read path (`if (cachevalue) return *cachevalue`)
+is still active — it just never fires.
+
+**Why it is likely correct to leave this disabled**: expression nodes in the AST are
+shared objects (the same `operation` can appear in multiple expressions or be evaluated
+against different inputs). Caching the first result and returning it for all subsequent
+evaluations would be wrong whenever the inputs differ (e.g. different column values
+from different rows). Caching would only be safe for sub-expressions that are constant
+(contain no column references or free variables) — a pure expression evaluated once
+could be cached. Implementing this safely requires a static analysis pass to identify
+constant sub-expressions before evaluation begins.
+
+**If ever enabled**: the caching would need to be keyed by the input operands, or
+restricted to nodes provably free of column references.
+
+---
+
+## 36. `lazyvec` and short-circuit evaluation
+
+The eval dispatch signature uses `lazyvec<operand_t>` for the operand vector. Whether
+this type defers evaluation of individual operands (enabling short-circuit) is not yet
+confirmed from the code read in this session.
+
+**The question**: does `logical_and` (`&&`) stop evaluating operands when it encounters
+`kleen::F`? Does `logical_or` (`||`) stop at `kleen::T`? The `Xleft_` macro (tree.h
+line 457) iterates all operands unconditionally — if `lazyvec` does not defer, logical
+operators are always eager. This would mean evaluating `expensive_expr && false_expr`
+in full even when `false_expr` is already known to be F.
+
+**Why this matters**: in trie traversal, pruning expressions are evaluated at every
+node. Short-circuit evaluation of `&&` and `||` could save significant work for complex
+predicates. Confirm `lazyvec` behaviour before assuming it.
+
+---
+
+## 37. JOIN semantics from kleen evaluation
+
+The claim (noted in CODEBASE_GUIDE.md planned features) is that SQL JOIN logic falls
+out naturally from expression evaluation with kleen pruning, without special JOIN
+implementation. The argument: a two-table cross-predicate evaluated against the
+combined lattice of both tables uses the same interval-based kleen pruning as a
+single-table query — the mechanics are identical; only the predicate spans both tables'
+columns.
+
+**This claim has not been verified with a concrete example.** Before implementing JOIN
+syntax, construct a minimal test:
+- Store two tables T1 and T2 in the same `store` (each with table-name prefix)
+- Write an expression spanning columns from both tables
+- Confirm the iterator yields only rows where the join predicate is satisfied
+- Confirm the kleen pruning at trie nodes correctly prunes cross-table branches
+
+If the claim holds, JOIN implementation reduces to: (1) parsing JOIN syntax into a
+combined expression, (2) presenting a result row that projects the correct columns from
+each table. No new traversal or merge-join machinery needed.
+
+---
+
+## 38. `<=>` as the foundation for all comparison operators
+
+Once `<=>` is implemented (returning `interval<sign>`, see §32), the six comparison
+operators `<`, `>`, `==`, `!=`, `<=`, `>=` become derived: each checks whether a
+specific sign value lies in the `interval<sign>` result:
+
+```
+a < b   ↔  -1 ∈ (a <=> b)
+a == b  ↔   0 ∈ (a <=> b)
+a > b   ↔  +1 ∈ (a <=> b)
+a != b  ↔   0 ∉ (a <=> b)   (i.e. the set does not include 0)
+a <= b  ↔  +1 ∉ (a <=> b)
+a >= b  ↔  -1 ∉ (a <=> b)
+```
+
+Currently the six operators are implemented separately in `interval.h` with duplicated
+endpoint-comparison logic. Deriving them from `<=>` would unify and simplify the
+implementation. The subtraction-based approach (`sign(a - b)`) is the natural
+foundation for `<=>` on numeric intervals; direct endpoint comparison would become a
+performance optimisation of the general case.
+
+This is a future refactor opportunity that also resolves the OP_TABLE/parser gap (§30):
+`<=>` as a first-class OP_TABLE entry would be paired with its parse rule, and the
+derived operators could remain as syntactic sugar backed by the same implementation.
+
+---
+
+## 39. `RLIKE` / regex match operator — design and implementation path
+
+**Status in branches**: `dmi-000/dtree:coroutine` adds `X("RLIKE",rlike)` to `cmp_sym_`
+in `expr.h` (the x3 symbol table for comparison operators). This gives the parser a token
+for `RLIKE`, but no eval implementation exists (no corresponding `Xin2(rlike,...)` in
+`tree.h` or `OP_TABLE` entry in `operators.h`). The stub `qtl/re_and.h` in that branch
+implements regex intersection via `fork()` + `execl("re_and.py", ...)` — functional as
+a proof-of-concept, not viable for production.
+
+**The pruning problem**: `col RLIKE 'pattern'` must prune trie branches efficiently.
+When evaluating at a node whose path constrains column *i* to an interval `[lo, hi]`,
+the expression is U (unknown/possible) unless we can determine that no string in `[lo, hi]`
+can match `'pattern'` — in which case it is F (prune). This requires computing whether
+the intersection of the DFA for `[lo, hi]` (a range automaton over lexicographic order)
+with the DFA for `'pattern'` is empty.
+
+**`re_and` = regex intersection emptiness test**: given two regular expressions r0 and r1,
+`re_and(r0, r1)` returns true iff `L(r0) ∩ L(r1) ≠ ∅`. The coroutine branch's
+`re_and.py` performs this via a Python regex library. The right C++ approach:
+- **RE2** (`re2::RE2`) supports computing DFA product construction; intersection
+  emptiness can be tested by constructing the product automaton and checking reachability.
+- **Alternatively**: convert the interval `[lo, hi]` to a regex (or directly to an NFA),
+  then test intersection with the query pattern's NFA. The existing `re_and/` directory
+  in this repo contains a C++ regex intersection library — this is likely the intended
+  production implementation.
+
+**Integration path**:
+1. Add `op::rlike` to `OP_TABLE` in `operators.h`
+2. Add `X("RLIKE",rlike)` (or `"~="`) to `cmp_sym_` in `expr.h`
+3. Implement `Xin2(rlike, re_and)` in `tree.h`: `operand_t v0 RLIKE operand_t v1`
+   evaluates by extracting the string value from v0's interval and testing it against
+   the literal regex pattern in v1
+4. For pruning: when v0 is an interval (not a point), call `re_and(interval_regex(v0), v1_pattern)`
+   — return U if non-empty, F if empty
+5. `interval_regex(interval)` converts a lexicographic string interval `[lo, hi]` to a
+   regex; this is non-trivial but can be built from the prefix-tree structure of the trie
+
+**Note on syntax**: the existing codebase uses `~=` in comments/docs as the match
+operator. `RLIKE` is MySQL-compatible. Either or both can be registered in `cmp_sym_`.
+
+---
+
+## 40. SQL namespaces and `CREATE TABLE` — coroutine branch design
+
+`dmi-000/dtree:coroutine` significantly extends `sql.h` with a two-level symbol table:
+
+```cpp
+map<string, map<string, expr>>     symtab;  // namespace → name → column-expr
+map<string, map<string, interval>> valtab;  // namespace → name → value
+```
+
+Key additions:
+- **`CREATE TABLE t (col1 double, col2 varchar, ...)`**: auto-registers aliases
+  `symtab["t"]["col1"] = expr(op::column, "1")` and `symtab[""]["t.col1"] = same`.
+  Also creates `symtab["t"]["*"]` as a PRINT expression over all columns.
+- **`ALIAS name = expr INTO ns`** and **`SET name = val INTO ns`**: namespace-qualified
+  assignment with cross-namespace flattening (`ns.name` in the global namespace).
+- **Dotted names**: `id_char` extended to include `.`, so `table.column` parses as a
+  single identifier looked up in `symtab[""]`.
+- **`INSERT INTO table VALUES (...)`**: evaluates values in the table's namespace
+  (`symtab[table]`, `valtab[table]`).
+
+**Relation to §37 (JOIN from kleen)**: this design approaches multi-table queries from
+the parser side — columns are aliased to expressions at parse time, so the evaluator
+sees only column indices. The JOIN predicate (`t1.col = t2.col`) resolves to a
+cross-column comparison expression before evaluation. This is consistent with the
+kleen-pruning JOIN claim: the evaluator does not need to know it is doing a JOIN.
+
+**What this branch does not have**: the `RLIKE` token is added to `cmp_sym_` but there
+is no eval implementation. `CREATE TABLE` registers aliases but does not create a
+`store` schema. The design is at "parser wiring" stage.
+
+---
+
+## 41. `shared_memory_allocator` — cross-process persistent store
+
+`dmi-000/dtree:dmi-000-patch-2` adds `shared_memory_allocator/shared_memory_allocator.h`
+(Copyright 2019 Questrel, Inc.) — a complete `std::allocator`-compatible allocator backed
+by an `mmap`'d file:
+
+- **Power-of-2 freelist**: maintains per-size-class free lists in the mapped file header,
+  so allocation state persists across process restarts.
+- **OFD locks** (`F_OFD_SETLKW`): uses open-file-description locks (POSIX, Linux ≥3.15)
+  for safe concurrent access across multiple processes.
+- **Root pointer**: the header stores a typed root pointer (`_Tp* __root`) allowing the
+  mapped region to be treated as a persistent object graph.
+- **Drop-in**: `shared_memory_allocator<T>` inherits `std::allocator<T>` and can be
+  passed as the allocator template argument to `std::map`, `std::string`, etc.
+
+The `dmi-000-patch-2` branch experiments with wiring this into `store.h`'s `lattice`
+(the top-level trie map) and `string.h`'s string type, using
+`std::basic_string<char, char_traits<char>, shared_memory_allocator<char>>` as the
+key type. This work is at prototype stage (extensive `#if 0` guards, incomplete
+`path_key` class).
+
+**Future direction**: a persistent `store` backed by `shared_memory_allocator` would
+allow multiple processes to read/write the trie concurrently without serialisation
+overhead. The allocator infrastructure is complete; the integration work is substantial.
