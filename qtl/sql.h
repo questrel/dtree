@@ -338,7 +338,7 @@ static auto const select_clause=
 	    NOTRACE( std::cout << __LINE__ << "\n"; )
 	    if( at_c<0>( _attr(ctx)).which() == 0 ){
 	      if( auto s0=symtab.find(from); s0 != symtab.end() && s0->second.find("*") != s0->second.end() ) {
-                auto p=store::path()+r;
+                auto p=path()+r;
 	        s0->second["*"s].eval(valtab[from],p);
 	      }else{
 	        int i=0;
@@ -349,7 +349,7 @@ static auto const select_clause=
                 }
 	      }
 	    }else{
-	      auto p=store::path()+r;
+	      auto p=path()+r;
 	      NOTRACE( std::cout << p << '\n');
 	      for( auto e: boost::get<std::vector<qtl::expr>>( at_c<0>(_attr(ctx)) ) ){
 	        std::cout << e.bind(symtab[from]).eval(valtab[from],p)  << ',';
