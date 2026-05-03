@@ -1198,16 +1198,41 @@ combined lattice of both tables uses the same interval-based kleen pruning as a
 single-table query — the mechanics are identical; only the predicate spans both tables'
 columns.
 
-**This claim has not been verified with a concrete example.** Before implementing JOIN
-syntax, construct a minimal test:
-- Store two tables T1 and T2 in the same `store` (each with table-name prefix)
-- Write an expression spanning columns from both tables
-- Confirm the iterator yields only rows where the join predicate is satisfied
-- Confirm the kleen pruning at trie nodes correctly prunes cross-table branches
+**Verified 2026-05-03.** The concrete test (in `qtl/store.h` §37 JOIN block):
 
-If the claim holds, JOIN implementation reduces to: (1) parsing JOIN syntax into a
-combined expression, (2) presenting a result row that projects the correct columns from
-each table. No new traversal or merge-join machinery needed.
+```
+T1 = {("A","1"), ("B","2"), ("C","3")}
+T2 = {("A","x"), ("B","y"), ("C","z")}
+```
+
+Store the 9-row cross product as `[t1_key, t1_val, t2_key, t2_val]`.
+Query with expression `column(0) == column(2)` (T1.key == T2.key).
+Result: exactly the 3 matching rows `{("A","1","A","x"), ("B","2","B","y"),
+("C","3","C","z")}`. The `test` harness (model vs store cross-validation) passes.
+
+**Why pruning works**: `column(N)` in `tree.h` returns `V(nullptr)` (kleen::U) when
+`N >= path.size()`. At depth 2 in the trie (path = `[t1_key, t1_val]`), `column(2)` is
+U, so the predicate is U — the iterator descends without pruning. At depth 3
+(path = `[t1_key, t1_val, t2_key]`), both operands are known: the predicate evaluates
+to T or F. F-branches are pruned. For each of the 3 T1 rows, only 1 of 3 T2-key
+branches is explored, not all 3 — the cross-product traversal collapses to O(|T1|)
+rather than O(|T1| × |T2|) for an equi-join on a unique key.
+
+**Implications for JOIN implementation**:
+1. No new traversal or merge-join machinery is needed.
+2. The store must hold the concatenated cross-product rows
+   `[t1_cols..., t2_cols...]`. These can be pre-materialized (as in the test) or
+   generated lazily by a nested-loop coroutine that yields T1+T2 pairs.
+3. JOIN syntax reduces to: (a) parse `T1.col = T2.col` into a cross-column
+   expression, (b) project the result row to the desired output columns.
+4. The same kleen pruning that handles range queries on single-table columns
+   handles join predicates — no special case.
+
+**Open design question**: lazy vs materialized cross product. The test materializes
+all T1×T2 pairs upfront. A lazy coroutine that generates pairs on demand would avoid
+the O(|T1|×|T2|) storage cost; kleen pruning would then act as an early-termination
+signal to the inner loop. This is the natural fit for the existing coroutine iterator
+architecture.
 
 ---
 

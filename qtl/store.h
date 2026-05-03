@@ -2694,6 +2694,40 @@ using namespace lex::literals;
       }
      TRACE( qtl::store::dumpconfluence(); )
     }
+
+    // §37 JOIN validation: store T1×T2 cross product, query with column(0)==column(2)
+    // T1 = {("A","1"),("B","2"),("C","3")}, T2 = {("A","x"),("B","y"),("C","z")}
+    // Expected: 3 matching rows where T1.key == T2.key
+    {
+      qtl::test jpl;
+      std::vector<qtl::row> t1 = {{"A"_s,"1"_s}, {"B"_s,"2"_s}, {"C"_s,"3"_s}};
+      std::vector<qtl::row> t2 = {{"A"_s,"x"_s}, {"B"_s,"y"_s}, {"C"_s,"z"_s}};
+
+      for(auto& r1 : t1)
+        for(auto& r2 : t2)
+          jpl[qtl::row()] = r1 + r2;  // store [t1_key, t1_val, t2_key, t2_val]
+
+      // column(0)==column(2): T1.key == T2.key
+      auto join_key_eq =
+        qtl::expr(qtl::op::column, std::string("0")) ==
+        qtl::expr(qtl::op::column, std::string("2"));
+
+      std::cerr << "\n§37 JOIN test: " << join_key_eq.stringify() << "\n";
+      std::set<qtl::row> result;
+      for(auto r : jpl[join_key_eq]){
+        std::cerr << "  " << r << "\n";
+        result.insert(r);
+      }
+
+      std::set<qtl::row> expected = {
+        {"A"_s,"1"_s,"A"_s,"x"_s},
+        {"B"_s,"2"_s,"B"_s,"y"_s},
+        {"C"_s,"3"_s,"C"_s,"z"_s},
+      };
+      assert(result == expected);
+      std::cerr << "§37 JOIN test PASSED (" << result.size() << " rows)\n";
+    }
+
     exit(0);
   }
 #endif
