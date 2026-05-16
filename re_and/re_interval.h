@@ -132,7 +132,42 @@ struct re_parser {
     n->right = right;
     return n;
   }
-  
+
+  // Apply postfix quantifier (*, +, ?, {n,m}) to a base node.
+  re_node* apply_quant(re_node* n) {
+    if (!n) return n;
+    if (peek() == '*') {
+      consume('*');
+      return make_node(re_node::STAR, 0, 0, n);
+    }
+    if (peek() == '+') {
+      consume('+');
+      return make_node(re_node::CONCAT, 0, 0, n, make_node(re_node::STAR, 0, 0, n));
+    }
+    if (peek() == '?') {
+      consume('?');
+      return make_node(re_node::UNION, 0, 0, make_node(re_node::EPSILON), n);
+    }
+    if (peek() == '{') {
+      int lo = 0, hi = 0;
+      parse_brace(lo, hi);
+      if (lo == 0 && hi == 10000) return make_node(re_node::STAR, 0, 0, n);
+      if (lo == 0 && hi == 1) return make_node(re_node::UNION, 0, 0, make_node(re_node::EPSILON), n);
+      if (lo == 1 && hi == 10000) return make_node(re_node::CONCAT, 0, 0, n, make_node(re_node::STAR, 0, 0, n));
+      re_node* result = nullptr;
+      for (int i = 0; i < lo; ++i)
+        result = result ? make_node(re_node::CONCAT, 0, 0, result, n) : n;
+      if (hi > lo) {
+        re_node* opt = make_node(re_node::UNION, 0, 0, make_node(re_node::EPSILON), n);
+        for (int i = lo; i < hi; ++i)
+          result = result ? make_node(re_node::CONCAT, 0, 0, result, opt) : opt;
+      }
+      return result ? result : n;
+    }
+    return n;
+  }
+
+
   re_node* parse_expr() {
     re_node* left = parse_term();
     if (!left) return nullptr;
@@ -147,7 +182,6 @@ struct re_parser {
   re_node* parse_term() {
     re_node* left = parse_factor();
     while (left && peek() && peek() != ')' && peek() != '|' && peek() != '\n') {
-      if (peek() == '$' || peek() == '^') break;
       if (peek() == '*' || peek() == '+' || peek() == '?' || peek() == '{') break;
       re_node* r = parse_factor();
       if (!r) break;
@@ -208,8 +242,7 @@ struct re_parser {
           consume(')');
           re_node* n = make_node(re_node::LOOKAHEAD);
           n->inner = inner;
-          if (peek() == '*') { consume('*'); return make_node(re_node::STAR, 0, 0, n); }
-          return n;
+          return apply_quant(n);
         }
         if (type == '!') { // negative lookahead (?!...)
           consume('!');
@@ -217,8 +250,7 @@ struct re_parser {
           consume(')');
           re_node* n = make_node(re_node::NEG_LOOKAHEAD);
           n->inner = inner;
-          if (peek() == '*') { consume('*'); return make_node(re_node::STAR, 0, 0, n); }
-          return n;
+          return apply_quant(n);
         }
         if (type == '<') {
           consume('<');
@@ -229,8 +261,7 @@ struct re_parser {
             consume(')');
             re_node* n = make_node(re_node::LOOKBEHIND);
             n->inner = inner;
-            if (peek() == '*') { consume('*'); return make_node(re_node::STAR, 0, 0, n); }
-            return n;
+            return apply_quant(n);
           }
           if (subtype == '!') { // negative lookbehind (?<!...)
             consume('!');
@@ -238,8 +269,7 @@ struct re_parser {
             consume(')');
             re_node* n = make_node(re_node::NEG_LOOKBEHIND);
             n->inner = inner;
-            if (peek() == '*') { consume('*'); return make_node(re_node::STAR, 0, 0, n); }
-            return n;
+            return apply_quant(n);
           }
           // Named capture group (?<name>...)
           if (subtype >= 'a' && subtype <= 'z') {
@@ -253,8 +283,7 @@ struct re_parser {
               re_node* n = make_node(re_node::CAPTURE);
               n->capture_name = name;
               n->inner = inner;
-              if (peek() == '*') { consume('*'); return make_node(re_node::STAR, 0, 0, n); }
-              return n;
+              return apply_quant(n);
             }
           }
           // Unrecognized (?<...), treat as non-capturing
@@ -262,8 +291,7 @@ struct re_parser {
           consume(')');
           re_node* n = make_node(re_node::NONCAPTURE);
           n->inner = inner;
-          if (peek() == '*') { consume('*'); return make_node(re_node::STAR, 0, 0, n); }
-          return n;
+          return apply_quant(n);
         }
         if (type == ':') { // non-capturing group (?:...)
           consume(':');
@@ -271,40 +299,33 @@ struct re_parser {
           consume(')');
           re_node* n = make_node(re_node::NONCAPTURE);
           n->inner = inner;
-          if (peek() == '*') { consume('*'); return make_node(re_node::STAR, 0, 0, n); }
-          return n;
+          return apply_quant(n);
         }
         if (type == 's') { // (?s) dotall - dot matches newline
           consume('s');
           consume(')');
           re_node* n = make_node(re_node::DOTALL);
-          if (peek() == '*') { consume('*'); return make_node(re_node::STAR, 0, 0, n); }
-          return n;
+          return apply_quant(n);
         }
         // Unrecognized (?...), treat as non-capturing
         re_node* inner = parse_expr();
         consume(')');
         re_node* n = make_node(re_node::NONCAPTURE);
         n->inner = inner;
-        if (peek() == '*') { consume('*'); return make_node(re_node::STAR, 0, 0, n); }
-        return n;
+        return apply_quant(n);
       }
       // Not a special group, parse as regular group
       re_node* n = parse_expr();
       consume(')');
-      if (peek() == '*') {
-        consume('*');
-        return make_node(re_node::STAR, 0, 0, n);
-      }
-      return n;
+      return apply_quant(n);
     }
-    if (peek() == '[') return parse_bracket();
+    if (peek() == '[') return apply_quant(parse_bracket());
     if (peek() == '.') {
       consume('.');
       if (has_opt(std::regex_constants::basic) || has_opt(std::regex_constants::grep)) {
         consume('\\');
       }
-      return make_node(re_node::DOT);
+      return apply_quant(make_node(re_node::DOT));
     }
     if (peek() == '^') {
       consume('^');
@@ -320,7 +341,7 @@ struct re_parser {
       }
       return make_node(re_node::ANCHOR_END);
     }
-    if (peek() == '\\') return parse_escape();
+    if (peek() == '\\') return apply_quant(parse_escape());
     if (peek() == '*') {
       consume('*');
       if (has_opt(std::regex_constants::basic) || has_opt(std::regex_constants::grep)) {
@@ -363,7 +384,7 @@ struct re_parser {
       }
       return result;
     }
-    if (peek()) { char c = peek(); consume(c); return make_node(re_node::CHAR, c); }
+    if (peek()) { char c = peek(); consume(c); return apply_quant(make_node(re_node::CHAR, c)); }
     return nullptr;
   }
   
@@ -955,9 +976,12 @@ nfa regex_to_nfa(const std::string& re, std::regex_constants::syntax_option_type
   if (!out.empty()) {
     auto [start, accept] = out[n.parse_tree];
     n.start = start;
+    // Clear accepting flags set by sub-NFAs during incremental build; only the
+    // root's end state is the true accepting state for the whole pattern.
+    for (auto& st : n.states) st.accepting = false;
     n.set_accepting(accept);
   }
-  
+
   // Scan parse tree for anchors
   std::function<void(re_node*)> scan_anchors = [&](re_node* node) {
     if (!node) return;
@@ -1521,7 +1545,8 @@ std::optional<bool> regex_intersects_interval(const std::string& re, const std::
  * @return true if there exists a string in the intersection
  */
 bool nfa_intersects_interval(const nfa& nfa_regex, const std::string& lo, const std::string& hi) {
-  if (lo >= hi) return false;
+  // empty hi means +infinity; only skip if interval is genuinely empty
+  if (!hi.empty() && lo >= hi) return false;
   
   try {
     int max_len = std::max(lo.size(), hi.size()) + 10;
@@ -1864,6 +1889,99 @@ bool nfa_intersects_interval(const nfa& nfa_regex, const std::string& lo, const 
     
     return false;
   } catch (...) { return false; }
+}
+
+// Build a helper NFA from a parse-tree node stored inside a parent NFA.
+nfa build_sub_nfa(re_node* node) {
+  nfa out;
+  if (!node) return out;
+  std::map<re_node*, std::pair<int,int>> map;
+  build_nfa(node, out, map);
+  if (!map.empty()) {
+    auto [s, a] = map[node];
+    out.start = s;
+    out.set_accepting(a);
+  }
+  return out;
+}
+
+// nfa_match: full-string match (like std::regex_match — the whole string must match)
+bool nfa_match(const nfa& n, const std::string& str) {
+  nfa lb_nfa  = build_sub_nfa(n.lookbehind_node);
+  nfa la_nfa  = build_sub_nfa(n.lookahead_node);
+  nfa nla_nfa = build_sub_nfa(n.neg_lookahead_node);
+
+  std::set<int> cur = eps_closure(n, {n.start});
+
+  for (size_t i = 0; i <= str.size(); ++i) {
+    if (n.has_lookbehind || n.has_neg_lookbehind) {
+      std::set<int> filtered;
+      std::string prefix = str.substr(0, i);
+      for (int s : cur) {
+        if (s < 0 || s >= (int)n.states.size()) { filtered.insert(s); continue; }
+        if (n.states[s].is_lb_check &&
+            !eval_lookbehind(lb_nfa, prefix, n.states[s].lb_check_negated)) continue;
+        filtered.insert(s);
+      }
+      cur = filtered;
+    }
+    if (cur.empty()) return false;
+
+    if (i == str.size()) {
+      for (int s : cur) {
+        if (s < 0 || s >= (int)n.states.size() || !n.states[s].accepting) continue;
+        if (n.has_lookahead  && n.lookahead_node     && !eval_lookahead(la_nfa,  str, i, str)) continue;
+        if (n.has_neg_lookahead && n.neg_lookahead_node &&  eval_lookahead(nla_nfa, str, i, str)) continue;
+        return true;
+      }
+      return false;
+    }
+    cur = move(n, cur, str[i]);
+    cur = eps_closure(n, cur);
+  }
+  return false;
+}
+
+// nfa_search: substring match (like std::regex_search — pattern may match anywhere)
+// Respects ^ (only tries from position 0) and $ (only accepts at end of string).
+bool nfa_search(const nfa& n, const std::string& str) {
+  nfa lb_nfa  = build_sub_nfa(n.lookbehind_node);
+  nfa la_nfa  = build_sub_nfa(n.lookahead_node);
+  nfa nla_nfa = build_sub_nfa(n.neg_lookahead_node);
+
+  for (size_t start = 0; start <= str.size(); ++start) {
+    if (n.has_start_anchor && start != 0) break;
+
+    std::set<int> cur = eps_closure(n, {n.start});
+
+    for (size_t i = start; i <= str.size(); ++i) {
+      if (n.has_lookbehind || n.has_neg_lookbehind) {
+        std::set<int> filtered;
+        std::string prefix = str.substr(0, i);
+        for (int s : cur) {
+          if (s < 0 || s >= (int)n.states.size()) { filtered.insert(s); continue; }
+          if (n.states[s].is_lb_check &&
+              !eval_lookbehind(lb_nfa, prefix, n.states[s].lb_check_negated)) continue;
+          filtered.insert(s);
+        }
+        cur = filtered;
+      }
+      if (cur.empty()) break;
+
+      for (int s : cur) {
+        if (s < 0 || s >= (int)n.states.size() || !n.states[s].accepting) continue;
+        if (n.has_end_anchor && i != str.size()) continue;
+        if (n.has_lookahead  && n.lookahead_node     && !eval_lookahead(la_nfa,  str, i, str)) continue;
+        if (n.has_neg_lookahead && n.neg_lookahead_node &&  eval_lookahead(nla_nfa, str, i, str)) continue;
+        return true;
+      }
+
+      if (i == str.size()) break;
+      cur = move(n, cur, str[i]);
+      cur = eps_closure(n, cur);
+    }
+  }
+  return false;
 }
 
 } // namespace qtl

@@ -583,7 +583,9 @@ CMP_TABLE
 #undef X
   );
 #else
- static auto const cmp_op=cmp_sym;
+ static auto const search_kw = x3::no_case[lit("SEARCH")] >> !alnum >> !lit('_') >> attr((unsigned)(int)op::search);
+ static auto const match_kw  = x3::no_case[lit("MATCH")]  >> !alnum >> !lit('_') >> attr((unsigned)(int)op::match);
+ static auto const cmp_op = cmp_sym | search_kw | match_kw;
 #endif
 static auto const cmp_rule=expr_rule_t{}=
   ( 

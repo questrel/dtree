@@ -10,6 +10,7 @@
 #include <typeinfo>
 #include <optional>
 #include "operators.h"
+#include "../re_and/re_interval.h"
 namespace qtl{
   enum class op{
 #define X(n,a,o,f,p) n,
@@ -453,6 +454,32 @@ inline static const std::map<std::string,std::function<operand_t(const std::vect
  
 #define Xpreop(n,o)  T(n,o, return o(operand_t)(v[0]); )
 #define Xin2(n,o)  T(n,o, return ((operand_t)(v[0]) o (operand_t)(v[1])); )
+#define Xsearch(n,o) T(n,o, \
+  if( v[0].is_null() || v[1].is_null() ) return V(nullptr); \
+  if( !v[0].is_point() || !v[1].is_point() ) return V(nullptr); \
+  std::string s_   = (std::string)v[0].l().value(); \
+  std::string pat_ = (std::string)v[1].l().value(); \
+  try { \
+    return V(qtl::nfa_search(qtl::regex_to_nfa(pat_), s_) ? kleen::T : kleen::F); \
+  } catch(...) { return V(nullptr); } \
+)
+#define Xmatch(n,o) T(n,o, \
+  if( v[0].is_null() || v[1].is_null() ) return V(nullptr); \
+  if( !v[1].is_point() ) return V(nullptr); \
+  std::string pat_ = (std::string)v[1].l().value(); \
+  if( !v[0].is_point() ) { \
+    try { \
+      std::string lo_ = v[0].l().is_inf() ? "" : (std::string)v[0].l().value(); \
+      std::string hi_ = v[0].u().is_inf() ? "" : (std::string)v[0].u().value(); \
+      return V(qtl::nfa_intersects_interval(qtl::regex_to_nfa(pat_), lo_, hi_) \
+               ? kleen::U : kleen::F); \
+    } catch(...) { return V(nullptr); } \
+  } \
+  std::string s_   = (std::string)v[0].l().value(); \
+  try { \
+    return V(qtl::nfa_match(qtl::regex_to_nfa(pat_), s_) ? kleen::T : kleen::F); \
+  } catch(...) { return V(nullptr); } \
+)
 #define Xright2(n,o)  Xin2(n,o)
 #define Xleft_(n,o)  T(n,o, NOTRACE( std::cerr << __PRETTY_FUNCTION__  <<'\n'; )  \
   if( v.size()==0 ){ \
@@ -636,6 +663,14 @@ static inline ps stri_right2(const operation &o,const std::string&s,const Vp &v)
 template<typename Vp=std::vector<ps>>
 static inline ps stri_in2(const operation &o,const std::string& s,const Vp &v){
   return ps(par(o.precedence(),v[0]) +  s + par(o.precedence(),v[1]),o.precedence());
+}
+template<typename Vp=std::vector<ps>>
+static inline ps stri_search(const operation &o,const std::string& s,const Vp &v){
+  return ps(par(o.precedence(),v[0]) + " " + s + " " + par(o.precedence(),v[1]),o.precedence());
+}
+template<typename Vp=std::vector<ps>>
+static inline ps stri_match(const operation &o,const std::string& s,const Vp &v){
+  return ps(par(o.precedence(),v[0]) + " " + s + " " + par(o.precedence(),v[1]),o.precedence());
 }
 
 #if 0

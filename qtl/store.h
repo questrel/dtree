@@ -1857,8 +1857,10 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
 	for( auto s:v->divs()[d] ){
 	  TRACE(std::cerr <<  qtl::type_name<decltype(s)>() << "\n"; )
           TRACE(std::cerr << s << "\n"; )
-	  TRACE(std::cerr << p+segment(d,s) << "\n"; )
-	  co_yield search_vertex(l, p+segment(d,s),e);
+	  auto p2 = p+segment(d,s);
+	  TRACE(std::cerr << p2 << "\n"; )
+	  if( e.admits(p2) == kleen::F ) continue;
+	  co_yield search_vertex(l, p2, e);
 	}
     }
 #if 0
@@ -2726,6 +2728,45 @@ using namespace lex::literals;
       };
       assert(result == expected);
       std::cerr << "§37 JOIN test PASSED (" << result.size() << " rows)\n";
+    }
+
+    // §38 SEARCH/MATCH: regex operators using re_interval NFA engine
+    {
+      qtl::test rpl;
+      rpl[qtl::row()] = qtl::row{"apple"_s};
+      rpl[qtl::row()] = qtl::row{"banana"_s};
+      rpl[qtl::row()] = qtl::row{"apricot"_s};
+      rpl[qtl::row()] = qtl::row{"cherry"_s};
+
+      // SEARCH: column(0) SEARCH "an" — unanchored, finds "banana"
+      auto search_expr = qtl::expr(qtl::op::search, {
+        qtl::expr(qtl::op::column, std::string("0")),
+        qtl::expr(qtl::op::lit, std::string("an"))
+      });
+      std::cerr << "\n§38 SEARCH test: " << search_expr.stringify() << "\n";
+      std::set<qtl::row> search_result;
+      for(auto r : rpl[search_expr]){
+        std::cerr << "  " << r << "\n";
+        search_result.insert(r);
+      }
+      std::set<qtl::row> search_expected = {qtl::row{"banana"_s}};
+      assert(search_result == search_expected);
+      std::cerr << "§38 SEARCH test PASSED (" << search_result.size() << " rows)\n";
+
+      // MATCH: column(0) MATCH "a.*" — full-string, finds "apple" and "apricot"
+      auto match_expr = qtl::expr(qtl::op::match, {
+        qtl::expr(qtl::op::column, std::string("0")),
+        qtl::expr(qtl::op::lit, std::string("a.*"))
+      });
+      std::cerr << "§38 MATCH test: " << match_expr.stringify() << "\n";
+      std::set<qtl::row> match_result;
+      for(auto r : rpl[match_expr]){
+        std::cerr << "  " << r << "\n";
+        match_result.insert(r);
+      }
+      std::set<qtl::row> match_expected = {qtl::row{"apple"_s}, qtl::row{"apricot"_s}};
+      assert(match_result == match_expected);
+      std::cerr << "§38 MATCH test PASSED (" << match_result.size() << " rows)\n";
     }
 
     exit(0);
