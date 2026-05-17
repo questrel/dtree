@@ -583,9 +583,21 @@ CMP_TABLE
 #undef X
   );
 #else
- static auto const search_kw = x3::no_case[lit("SEARCH")] >> !alnum >> !lit('_') >> attr((unsigned)(int)op::search);
- static auto const match_kw  = x3::no_case[lit("MATCH")]  >> !alnum >> !lit('_') >> attr((unsigned)(int)op::match);
- static auto const cmp_op = cmp_sym | search_kw | match_kw;
+ // cmp_op must be an x3::rule with explicit attribute type unsigned.
+ // Using cmp_sym | kw1 | kw2 as a bare alternative creates
+ // boost::variant<unsigned,unsigned,unsigned> (X3 does not deduplicate identical
+ // types in the alternatives' type sequence).  Wrapping in a rule forces the
+ // attribute to unsigned.  The keyword alternatives use _val in their semantic
+ // action (making their effective attribute unused_type), so the body ends up
+ // with a single non-unused type (unsigned, from cmp_sym) — no variant.
+ static x3::rule<struct cmp_op_tag, unsigned> const cmp_op{"cmp_op"};
+ static auto const cmp_op_def =
+     cmp_sym [ ([](auto& ctx){ _val(ctx) = _attr(ctx); }) ]
+   | (x3::no_case[lit("SEARCH")] >> !alnum >> !lit('_'))
+         [ ([](auto& ctx){ _val(ctx) = (unsigned)(int)op::search; }) ]
+   | (x3::no_case[lit("MATCH")]  >> !alnum >> !lit('_'))
+         [ ([](auto& ctx){ _val(ctx) = (unsigned)(int)op::match; }) ];
+ BOOST_SPIRIT_DEFINE(cmp_op)
 #endif
 static auto const cmp_rule=expr_rule_t{}=
   ( 
