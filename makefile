@@ -2,8 +2,11 @@
 # All 8 tests build successfully!
 
 CXX := $(shell which clang++ 2>/dev/null || which g++ 2>/dev/null || echo clang++)
-CXXSTD := -std=c++20
+CXXSTD ?= -std=c++20
 CXXFLAGS := $(CXXSTD) -fno-omit-frame-pointer
+# TODO(F2): remove -DF2_PENDING once F2 (MATCH boundary semantics, see
+# REVIEW_FIXES_PLAN.md) lands and store.h's §39a assert is unconditional.
+CXXFLAGS += -DF2_PENDING
 
 # Boost include (if needed)
 ifneq ($(wildcard /opt/homebrew/include/boost/version.hpp),)
@@ -20,45 +23,67 @@ FXX := $(CXX)
 FUZZ := afl-fuzz
 FENV := AFL_NO_ARITH=1 AFL_EXIT_WHEN_DONE=1 AFL_HANG_TMOUT=100
 FDIR := fuzz
-SPLIT := perl -pe 'BEGIN{$$a="aa"}open STDOUT,">$$ARGV[0].$$a++;END{}' -
+SPLIT := perl -pe 'BEGIN{$$a="aa"}open STDOUT,">$$ARGV[0]".$$a++;END{}' -
 
 .SECONDARY:
 .SUFFIXES:
 
 all: out.test.out string.test.out container.test.out number.test.out interval.test.out expr.test.out sql.test.out store.test.out
 
+# Build all 8 targets and replay a shuffled fuzz corpus through each,
+# logging the run. Corpus files are seeded/generated under $(FDIR)/%.in/
+# (see the $(FDIR)/%.in/aa rule below); store's corpus includes the
+# checked-in fuzz/store.in/cut seed.
+tests: out.test.log string.test.log container.test.log number.test.log interval.test.log expr.test.log sql.test.log store.test.log
+
+%.test.log: %.test.out $(FDIR)/%.in/aa
+	perl -MList::Util=shuffle -e 'print shuffle <>' $(FDIR)/$(*F).in/* | tee $(*F).test.in | ./$(*F).test.out 2>&1 | tee $@
+
+# Auto-deps: compiler-generated header dependencies replace hand-maintained
+# per-target prerequisite lists (which drifted / were dropped). Each recipe
+# below writes a target-specific .d file (-MF $@.d, -MT $@ so the recorded
+# target name matches the actual make target rather than the shared
+# test.cpp), and -include $(wildcard *.d) at the bottom feeds them back in.
 %.test.out: qtl/%.h qtl/out.h qtl/string.h
 	mkdir -p compiles
-	$(CXX) $(CXXFLAGS) -o $@ -g3 -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).make.log
+	$(CXX) $(CXXFLAGS) -MMD -MP -MF $@.d -MT $@ -o $@ -g3 -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).make.log
 
 # Sanitizer builds
 %.asan.test.out: qtl/%.h qtl/out.h qtl/string.h
-	$(CXX) $(CXXFLAGS) -fsanitize=address -o $@ -g3 -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).asan.make.log
+	$(CXX) $(CXXFLAGS) -MMD -MP -MF $@.d -MT $@ -fsanitize=address -o $@ -g3 -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).asan.make.log
 
 %.ubsan.test.out: qtl/%.h qtl/out.h qtl/string.h
-	$(CXX) $(CXXFLAGS) -fsanitize=undefined -o $@ -g3 -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).ubsan.make.log
+	$(CXX) $(CXXFLAGS) -MMD -MP -MF $@.d -MT $@ -fsanitize=undefined -o $@ -g3 -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).ubsan.make.log
 
 %.san.test.out: qtl/%.h qtl/out.h qtl/string.h
-	$(CXX) $(CXXFLAGS) -fsanitize=address,undefined -o $@ -g3 -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).san.make.log
+	$(CXX) $(CXXFLAGS) -MMD -MP -MF $@.d -MT $@ -fsanitize=address,undefined -o $@ -g3 -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).san.make.log
 
 # Fuzzing builds (uses CXX with -fsanitize=fuzzer if available, otherwise regular build)
 %.fuzz.out: qtl/%.h qtl/out.h qtl/string.h
 	mkdir -p $(FDIR)
 	@if command -v afl-clang++ >/dev/null 2>&1; then \
-		afl-clang++ $(CXXFLAGS) -o $@ -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).fuzz.make.log; \
+		afl-clang++ $(CXXFLAGS) -MMD -MP -MF $@.d -MT $@ -o $@ -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).fuzz.make.log; \
 	else \
-		$(CXX) $(CXXFLAGS) -fsanitize=fuzzer-no-link -o $@ -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).fuzz.make.log || \
-		$(CXX) $(CXXFLAGS) -o $@ -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).fuzz.make.log; \
+		$(CXX) $(CXXFLAGS) -MMD -MP -MF $@.d -MT $@ -fsanitize=fuzzer-no-link -o $@ -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).fuzz.make.log || \
+		$(CXX) $(CXXFLAGS) -MMD -MP -MF $@.d -MT $@ -o $@ -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).fuzz.make.log; \
 	fi
 
+# Corpus seed: run the test binary's own "fuzz" argv mode (store.h emits a
+# small alphabet; other headers without that branch just hit cin EOF
+# immediately since stdin is /dev/null here) and split its output into
+# per-line corpus files. fuzz/store.in/cut (restored from upstream) is a
+# hand-picked seed that sits alongside these generated files.
+$(FDIR)/%.in/aa: %.test.out
+	mkdir -p $(FDIR)/$(*F).in/ && ./$(*F).test.out fuzz < /dev/null | $(SPLIT) $(FDIR)/$(*F).in/
+
 %.out: %.cpp
-	$(CXX) $(CXXFLAGS) -o $@ -g3 $<
+	$(CXX) $(CXXFLAGS) -MMD -MP -MF $@.d -MT $@ -o $@ -g3 $<
 
 cleanlog:
 	rm -f *.{test,error}.log
 
 clean: cleanlog
-	rm -f *.out
+	rm -f *.out *.d
 	rm -rf compiles $(FDIR)
 
 info:
@@ -70,11 +95,18 @@ info:
 help:
 	@echo "Targets:"
 	@echo "  all              - Build all 8 tests"
+	@echo "  tests            - Build all 8 tests and replay a fuzz corpus through each (%.test.log)"
 	@echo "  *.test.out       - Build specific test"
+	@echo "  *.test.log       - Replay a shuffled fuzz corpus through a test binary"
 	@echo "  *.asan.test.out  - Build with AddressSanitizer"
 	@echo "  *.ubsan.test.out - Build with UBSan"
 	@echo "  *.san.test.out   - Build with all sanitizers"
 	@echo "  *.fuzz.out       - Build for fuzzing (needs afl-fuzz or libFuzzer)"
 	@echo "  clean            - Remove build artifacts"
+	@echo ""
+	@echo "CXXSTD defaults to -std=c++20; override e.g. 'make CXXSTD=-std=c++17'"
+	@echo "for the old C++17 toolchain path (see TOOLCHAIN_ISSUES.md)."
 
-.PHONY: all clean cleanlog info help
+-include $(wildcard *.d)
+
+.PHONY: all tests clean cleanlog info help

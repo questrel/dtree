@@ -341,6 +341,73 @@ correct); memory stays bounded on a large duplicate-heavy scan.
 **Verify**: `touch qtl/tree.h && make store.test.out` rebuilds; `make tests`
 replays the corpus.
 
+**Status**: DONE (split across two commits: 6025099 — `Makefile.simple`
+deletion + `fuzz/store.in/cut` restore, staged separately by a `git
+checkout upstream/coro --` earlier in the session and by an earlier `git rm`
+— and this commit, which carries the actual `makefile`/`.gitignore`/
+`TOOLCHAIN_ISSUES.md` diffs; a `git add` invocation between the two failed
+outright on a stale `Makefile.simple` pathspec and silently staged nothing
+else, so the first commit went out with only the two paths that were
+already staged beforehand. No functional difference — both are part of the
+same uncommitted F12 change set at the time; parent of 6025099 is f55f359)
+— all three sub-parts plus the
+`CXXSTD`/`Makefile.simple` fold, in one commit:
+- (a) auto-deps: every compile recipe (`%.test.out`, `%.asan/.ubsan/.san.test.out`,
+  `%.fuzz.out`'s three branches, `%.out`) now gets `-MMD -MP -MF $@.d -MT $@`;
+  `-MF`/`-MT` are necessary beyond the plan's literal `-MMD -MP` wording
+  because every target compiles the *same* `test.cpp` — without `-MF`/`-MT`
+  clang derives one shared `test.d` naming `test.o` as the make target, which
+  would silently defeat per-target dependency tracking. `-include
+  $(wildcard *.d)` added at the bottom. Verified: `touch qtl/tree.h && make
+  store.test.out` rebuilds (confirmed by timestamp + recompile output);
+  touching an unrelated already-built target's binary and re-running `make
+  store.test.out` reports "up to date" (no spurious rebuild).
+- (b) restored `tests:` and the `%.test.log` / `$(FDIR)/%.in/aa` rules from
+  `upstream/coro:makefile`, keeping current variable names (`FDIR`, `SPLIT`,
+  `FUZZ`, `FENV`, `FXX` already matched upstream's naming, no rename needed).
+  Added `< /dev/null` to the corpus-generation step's test-binary invocation
+  (not in upstream's version) since most of the 8 test headers block on
+  `std::cin` when run with no stdin redirection — without it, `make tests`
+  run non-interactively would hang; upstream's own note in CODEBASE_GUIDE.md
+  documents this exact EOF-on-/dev/null pattern is how `make all` avoids the
+  same problem today, so this is a corpus-mechanism-must-actually-terminate
+  fix, not a behavior change to the replay semantics.
+  **Found and fixed a latent pre-existing bug while restoring this**: the
+  current (pre-F12) `SPLIT` perl one-liner —
+  `'BEGIN{$$a="aa"}open STDOUT,">$$ARGV[0].$$a++;END{}'` — is missing the
+  closing `"` after `$$ARGV[0]` (upstream has
+  `">$$ARGV[0]"."$$a++`, i.e. string-concat outside the quotes). The current
+  version was never exercised (SPLIT was defined but unused by any rule
+  before this commit), so the bug was dormant; restoring the rules that
+  actually invoke `$(SPLIT)` immediately hit
+  `Can't find string terminator '"' anywhere before EOF`. Fixed to match
+  upstream's correct form as part of this same restoration (same commit,
+  since the restored rules don't work without it).
+- (c) `git checkout upstream/coro -- fuzz/store.in/cut` restored the corpus
+  seed (`fuzz/` is otherwise `.gitignore`d as generated; added a comment
+  there since a wholesale-ignored directory can't be selectively
+  un-ignored — the file is tracked via the explicit checkout regardless of
+  the ignore rule, which only governs untracked-file detection).
+- `CXXSTD :=` → `CXXSTD ?=` (overridable). `Makefile.simple` deleted (its
+  only purpose — forcing `-std=c++17` — is now `make CXXSTD=-std=c++17`;
+  it had also drifted from `makefile`, e.g. a different, non-buggy `SPLIT`
+  quoting than the one this commit just fixed). Added a short note to
+  `TOOLCHAIN_ISSUES.md` recording the equivalence for anyone who finds that
+  doc via search. Also added `CXXFLAGS += -DF2_PENDING` with a
+  `# TODO(F2): remove` comment per SONNET_FIX_INSTRUCTIONS.md, so
+  `store.test.out` now runs to completion (KNOWN FAILURE, not abort) under
+  plain `make` — previously required a hand-added flag to build store tests
+  at all.
+- Verified end-to-end: `make all` builds all 8 targets clean from scratch;
+  each binary run individually (`./X.test.out < /dev/null`) matches
+  CODEBASE_GUIDE's documented pass/fail table exactly (string.test.out's
+  intentional `exit(1)` stub included); `make tests` (backgrounded with a
+  kill-after-30s guard, since the harness has no `timeout` binary) completes
+  well inside that window for all 8 `%.test.log` targets, generates
+  `fuzz/<name>.in/` corpora, and `store.test.log` ends with the expected
+  `§39 KNOWN FAILURE (F2 fix pending)` line. `make CXXSTD=-std=c++17
+  out.test.out` confirmed the override actually reaches the compile command.
+
 ---
 
 ## P2 — decisions needed / semantic changes to ratify

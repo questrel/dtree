@@ -4,6 +4,21 @@
 
 The `cpp17-on-coro` branch toolchain issues have been resolved.
 
+## Update (F12, makefile restoration)
+
+`Makefile.simple` has been deleted — it had drifted from `makefile` (e.g.
+differing `SPLIT` perl-quote placement) and existed only to force
+`-std=c++17`. `makefile` now declares `CXXSTD ?= -std=c++20`, so the same
+C++17 fallback this file used to provide is just:
+
+```
+make CXXSTD=-std=c++17
+```
+
+(all other `Makefile.simple`-era workarounds below — Unicode cleanup,
+`compare_three_way` rename — are historical; the branch has since moved to
+full C++20 and those workarounds no longer apply to `makefile`.)
+
 ## Fixes Applied
 
 ### 1. Simplified Makefile

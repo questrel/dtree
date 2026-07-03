@@ -6,7 +6,14 @@
 *.fuzz.out
 *.dSYM/
 compiles/
+# fuzz/ is generated (corpus files, replay logs) except fuzz/store.in/cut,
+# a checked-in seed tracked explicitly in the index (git ignore rules don't
+# apply to already-tracked paths, so no negation pattern is needed/possible
+# here -- git can't un-ignore a file inside a wholesale-ignored directory).
 fuzz/
+*.d
+*.test.log
+*.test.in
 
 # Build logs
 *.make.log
