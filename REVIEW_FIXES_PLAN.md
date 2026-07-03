@@ -303,6 +303,72 @@ d. **SEARCH pruning**: implement the interval case of `Xsearch` by reusing
 build (`%.asan.test.out`) shows no leak on a repeated-MATCH query; add a perf
 sanity check (N-row scan compiles the pattern once).
 
+**Status (F10b only — b/c/d are separate items; a is F5, not mine)**: DONE
+(this commit, parent f708b88) — `nfa`'s four `re_node*` fields
+(`parse_tree`, `lookahead_node`, `neg_lookahead_node`, `lookbehind_node`)
+are now `std::shared_ptr<re_node>`. Only `parse_tree` is a true owning root
+(`std::shared_ptr<re_node>(p.parse(), delete_re_node)` in `regex_to_nfa`,
+deleter = `delete_re_node` as the plan suggests); the other three are set
+to `node->inner` in `regex_to_nfa`'s `scan_lookbehind`/`scan_lookahead`
+lambdas, which is an *alias into the same parse_tree graph*, not a separate
+allocation (confirmed by grepping every assignment site — there is exactly
+one `new`-rooted tree per `nfa`). Used the shared_ptr **aliasing
+constructor** (`std::shared_ptr<re_node>(n.parse_tree, node->inner)`) for
+those three so they share `parse_tree`'s refcount/control block instead of
+creating an independent owning `shared_ptr` over an already-owned node
+(which would double-free on destruction). All downstream read sites that
+need a raw `re_node*` (the `build_nfa`/`build_sub_nfa` calls and the
+`std::map<re_node*,...>` keys in `regex_intersects_interval`/
+`nfa_intersects_interval`) now call `.get()`; pure boolean-truthiness
+checks (`if (n.lookbehind_node)`) needed no change (shared_ptr's `explicit
+operator bool()` covers those). Interior `re_node::left/right/inner` links
+are untouched raw pointers, per the plan.
+
+**Found and fixed a second pre-existing bug while wiring up the deleter**:
+`delete_re_node` was defined but *never called* before this change (nothing
+owned/destroyed an `nfa`'s parse tree — this is exactly the F10 leak
+described above), so its naive unconditional recursive delete was never
+exercised end-to-end. The parser's postfix-quantifier expansion
+(`apply_quant`, e.g. `a+` → `CONCAT(a, STAR(a))`, and the `{lo,hi}` brace
+expansion) reuses the *same* `re_node*` as more than one child to avoid
+cloning — the parse tree is actually a DAG for any pattern using `+` or
+`{n,m}`. Wiring `delete_re_node` up as the shared_ptr deleter immediately
+hit a heap-use-after-free/double-free (confirmed via ASAN: crash inside
+`delete_re_node`'s own recursion, freeing the same node twice). Fixed by
+adding a `std::set<re_node*>`-tracked variant (`delete_re_node_seen`, a
+distinct name — not an overload of `delete_re_node`, to avoid "address of
+overloaded function" ambiguity where the shared_ptr constructor takes
+`delete_re_node`'s bare name) that visits/deletes each node exactly once
+regardless of how many parents reference it; `delete_re_node(re_node*)` is
+now a thin wrapper that seeds the visited-set. This is the minimal fix that
+stays inside the one function the plan named — it does not touch the
+parser's sharing behavior or `build_nfa`'s traversal.
+
+Verified: `re_and/re_interval_test.cpp` runs to completion (no crash;
+output byte-identical to the pre-F10b baseline, including its pre-existing
+"All tests: FAIL" line — confirmed via `git stash` diff — so nothing here
+changed test *correctness*, only fixed the crash/leak). `re_and/fuzz_test.cpp`
+still fails to compile with the same 4 pre-existing `optional<bool>`-vs-`bool`
+errors as before F9/F10b (API drift unrelated to ownership, out of scope).
+ASAN (`-fsanitize=address`) on `re_interval_test`: 0 heap-use-after-free/
+double-free errors (previously 1 abort); leaked-byte count dropped from
+10,936 bytes/172 allocations (pre-fix) to 120 bytes/3 allocations, and the
+remaining leaks' stack traces are entirely `libobjc`/`libxpc`/dyld
+initialization noise with zero `qtl::`/`re_node` frames — confirmed present
+identically on the pre-fix binary too (unrelated OS-level ASAN artifact, not
+ours to fix). `make store.asan.test.out` (`-DF2_PENDING` via makefile, per
+F12) run over the full store test suite (§37 JOIN, §38 SEARCH/MATCH, §38b
+F3, §39a/§39b F2 regression — the MATCH/SEARCH query loop): leaked bytes
+dropped from 609,628 bytes/9,528 allocations (pre-F10b) to 284 bytes/7
+allocations (all unrelated system-init noise, zero `regex_to_nfa`/
+`nfa_match`/`nfa_search`/`re_node`/`delete_re_node` frames in any leak
+stack — grepped for those symbols across the full ASAN report, no hits);
+zero use-after-free/double-free; run reaches the expected `§39 KNOWN
+FAILURE (F2 fix pending)` line. `make all` + individual runs of all 8
+`.test.out` binaries match the CODEBASE_GUIDE-documented pass/fail pattern
+exactly, no fallout. Two-TU link test (from F9) re-run clean: no
+`re_node`/`nfa`/`delete_re_node` duplicate symbols introduced.
+
 ### F11. dedup_search materializes every distinct row (new in this branch)
 `qtl/store.h:1884` — `std::set<qtl::row> seen` local to the per-query coroutine,
 wired into the `lval` iterator at :1658. Upstream iterated `search_vertex`

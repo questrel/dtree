@@ -29,6 +29,7 @@
 #include <cctype>
 #include <iostream>
 #include <optional>
+#include <memory>
 
 namespace qtl {
 
@@ -531,19 +532,29 @@ struct nfa_state {
 struct nfa {
   std::vector<nfa_state> states;
   int start = 0;
-  re_node* parse_tree = nullptr;
+  // Owning root of the parse tree (deleter calls delete_re_node to free the
+  // whole node graph recursively). nfa is copied around freely (by value,
+  // e.g. through build_sub_nfa/regex_to_nfa return values); shared_ptr makes
+  // that safe without a hand-written copy ctor/dtor. Interior re_node::left/
+  // right/inner links stay raw non-owning pointers -- only these four roots
+  // need ownership tracking.
+  std::shared_ptr<re_node> parse_tree = nullptr;
   bool has_partial = false;  // true if NFA contains PARTIAL nodes (uncertain matches)
   bool has_start_anchor = false;  // true if NFA has ^ anchor
   bool has_end_anchor = false;    // true if NFA has $ anchor
-  
-  // Lookahead info - for checking lookahead assertions during intersection
-  re_node* lookahead_node = nullptr; // parse tree node for positive lookahead
-  re_node* neg_lookahead_node = nullptr; // parse tree node for negative lookahead
+
+  // Lookahead info - for checking lookahead assertions during intersection.
+  // These alias into parse_tree's node graph (set via the aliasing
+  // shared_ptr ctor below in regex_to_nfa: same control block/refcount as
+  // parse_tree, different pointee) -- they do NOT own a separate
+  // allocation, so no double-delete risk.
+  std::shared_ptr<re_node> lookahead_node = nullptr; // parse tree node for positive lookahead
+  std::shared_ptr<re_node> neg_lookahead_node = nullptr; // parse tree node for negative lookahead
   bool has_lookahead = false;       // true if regex has positive lookahead
   bool has_neg_lookahead = false;   // true if regex has negative lookahead
-  
+
   // Lookbehind info - for checking lookbehind assertions during intersection
-  re_node* lookbehind_node = nullptr; // parse tree node for positive lookbehind
+  std::shared_ptr<re_node> lookbehind_node = nullptr; // parse tree node for positive lookbehind
   bool has_lookbehind = false;    // true if regex has positive lookbehind
   bool has_neg_lookbehind = false; // true if regex has negative lookbehind
   int next_lb_id = 1;              // Next lookbehind ID to assign
@@ -927,12 +938,27 @@ inline void build_nfa(re_node* node, nfa& n, std::map<re_node*, std::pair<int, i
   }
 }
 
-inline void delete_re_node(re_node* node) {
-  if (!node) return;
-  delete_re_node(node->left);
-  delete_re_node(node->right);
-  delete_re_node(node->inner);
+// Postfix-quantifier expansion (apply_quant, e.g. "a+" -> CONCAT(a, STAR(a)),
+// and the {lo,hi} brace expansion) reuses the same re_node* as more than one
+// child to avoid cloning -- the parse tree is therefore actually a DAG, not
+// a strict tree. Track visited nodes so a shared subtree is deleted exactly
+// once regardless of how many parents reference it (a naive unconditional
+// recursive delete here would double-free those shared nodes). A separate
+// name (not an overload of delete_re_node) avoids "address of overloaded
+// function" ambiguity where delete_re_node's bare name is used as a
+// shared_ptr deleter (nfa::parse_tree in regex_to_nfa).
+inline void delete_re_node_seen(re_node* node, std::set<re_node*>& seen) {
+  if (!node || seen.count(node)) return;
+  seen.insert(node);
+  delete_re_node_seen(node->left, seen);
+  delete_re_node_seen(node->right, seen);
+  delete_re_node_seen(node->inner, seen);
   delete node;
+}
+
+inline void delete_re_node(re_node* node) {
+  std::set<re_node*> seen;
+  delete_re_node_seen(node, seen);
 }
 
 /**
@@ -970,11 +996,11 @@ inline nfa regex_to_nfa(const std::string& re, std::regex_constants::syntax_opti
     opt = std::regex::ECMAScript;
   }
   re_parser p{re, opt};
-  n.parse_tree = p.parse();
+  n.parse_tree = std::shared_ptr<re_node>(p.parse(), delete_re_node);
   std::map<re_node*, std::pair<int, int>> out;
-  build_nfa(n.parse_tree, n, out);
+  build_nfa(n.parse_tree.get(), n, out);
   if (!out.empty()) {
-    auto [start, accept] = out[n.parse_tree];
+    auto [start, accept] = out[n.parse_tree.get()];
     n.start = start;
     // Clear accepting flags set by sub-NFAs during incremental build; only the
     // root's end state is the true accepting state for the whole pattern.
@@ -991,7 +1017,7 @@ inline nfa regex_to_nfa(const std::string& re, std::regex_constants::syntax_opti
     scan_anchors(node->right);
     scan_anchors(node->inner);
   };
-  scan_anchors(n.parse_tree);
+  scan_anchors(n.parse_tree.get());
   
   // Scan for lookbehind and build separate NFA for lookbehind pattern
   std::function<void(re_node*)> scan_lookbehind = [&](re_node* node) {
@@ -1001,16 +1027,16 @@ inline nfa regex_to_nfa(const std::string& re, std::regex_constants::syntax_opti
     scan_lookbehind(node->inner);
     if (node->t == re_node::LOOKBEHIND) {
       n.has_lookbehind = true;
-      n.lookbehind_node = node->inner;
+      n.lookbehind_node = std::shared_ptr<re_node>(n.parse_tree, node->inner);
     }
     if (node->t == re_node::NEG_LOOKBEHIND) {
       n.has_neg_lookbehind = true;
       if (!n.lookbehind_node) {
-        n.lookbehind_node = node->inner;
+        n.lookbehind_node = std::shared_ptr<re_node>(n.parse_tree, node->inner);
       }
     }
   };
-  scan_lookbehind(n.parse_tree);
+  scan_lookbehind(n.parse_tree.get());
   
   // Scan for lookahead
   std::function<void(re_node*)> scan_lookahead = [&](re_node* node) {
@@ -1021,17 +1047,17 @@ inline nfa regex_to_nfa(const std::string& re, std::regex_constants::syntax_opti
     if (node->t == re_node::LOOKAHEAD) {
       n.has_lookahead = true;
       if (!n.lookahead_node) {
-        n.lookahead_node = node->inner;
+        n.lookahead_node = std::shared_ptr<re_node>(n.parse_tree, node->inner);
       }
     }
     if (node->t == re_node::NEG_LOOKAHEAD) {
       n.has_neg_lookahead = true;
       if (!n.neg_lookahead_node) {
-        n.neg_lookahead_node = node->inner;
+        n.neg_lookahead_node = std::shared_ptr<re_node>(n.parse_tree, node->inner);
       }
     }
   };
-  scan_lookahead(n.parse_tree);
+  scan_lookahead(n.parse_tree.get());
   
   // Scan for backreferences
   std::function<void(re_node*)> scan_captures = [&](re_node* node) {
@@ -1043,7 +1069,7 @@ inline nfa regex_to_nfa(const std::string& re, std::regex_constants::syntax_opti
     scan_captures(node->right);
     scan_captures(node->inner);
   };
-  scan_captures(n.parse_tree);
+  scan_captures(n.parse_tree.get());
   
   return n;
 }
@@ -1335,9 +1361,9 @@ inline std::optional<bool> regex_intersects_interval(const std::string& re, cons
     bool has_valid_lookbehind = false;
     if ((nfa_regex.has_lookbehind || nfa_regex.has_neg_lookbehind) && nfa_regex.lookbehind_node) {
       std::map<re_node*, std::pair<int, int>> lb_out;
-      build_nfa(nfa_regex.lookbehind_node, lookbehind_nfa, lb_out);
+      build_nfa(nfa_regex.lookbehind_node.get(), lookbehind_nfa, lb_out);
       if (!lb_out.empty()) {
-        auto [start, accept] = lb_out[nfa_regex.lookbehind_node];
+        auto [start, accept] = lb_out[nfa_regex.lookbehind_node.get()];
         lookbehind_nfa.start = start;
         lookbehind_nfa.set_accepting(accept);
         has_valid_lookbehind = true;
@@ -1351,9 +1377,9 @@ inline std::optional<bool> regex_intersects_interval(const std::string& re, cons
     bool has_valid_neg_lookahead = false;
     if (nfa_regex.has_lookahead && nfa_regex.lookahead_node) {
       std::map<re_node*, std::pair<int, int>> la_out;
-      build_nfa(nfa_regex.lookahead_node, lookahead_nfa, la_out);
+      build_nfa(nfa_regex.lookahead_node.get(), lookahead_nfa, la_out);
       if (!la_out.empty()) {
-        auto [start, accept] = la_out[nfa_regex.lookahead_node];
+        auto [start, accept] = la_out[nfa_regex.lookahead_node.get()];
         lookahead_nfa.start = start;
         lookahead_nfa.set_accepting(accept);
         has_valid_lookahead = true;
@@ -1361,9 +1387,9 @@ inline std::optional<bool> regex_intersects_interval(const std::string& re, cons
     }
     if (nfa_regex.has_neg_lookahead && nfa_regex.neg_lookahead_node) {
       std::map<re_node*, std::pair<int, int>> la_out;
-      build_nfa(nfa_regex.neg_lookahead_node, neg_lookahead_nfa, la_out);
+      build_nfa(nfa_regex.neg_lookahead_node.get(), neg_lookahead_nfa, la_out);
       if (!la_out.empty()) {
-        auto [start, accept] = la_out[nfa_regex.neg_lookahead_node];
+        auto [start, accept] = la_out[nfa_regex.neg_lookahead_node.get()];
         neg_lookahead_nfa.start = start;
         neg_lookahead_nfa.set_accepting(accept);
         has_valid_neg_lookahead = true;
@@ -1568,9 +1594,9 @@ inline bool nfa_intersects_interval(const nfa& nfa_regex, const std::string& lo,
       bool has_valid_lookbehind = false;
       if (nfa_regex.lookbehind_node) {
         std::map<re_node*, std::pair<int, int>> lb_out;
-        build_nfa(nfa_regex.lookbehind_node, lookbehind_nfa, lb_out);
+        build_nfa(nfa_regex.lookbehind_node.get(), lookbehind_nfa, lb_out);
         if (!lb_out.empty()) {
-          auto [start, accept] = lb_out[nfa_regex.lookbehind_node];
+          auto [start, accept] = lb_out[nfa_regex.lookbehind_node.get()];
           lookbehind_nfa.start = start;
           lookbehind_nfa.set_accepting(accept);
           has_valid_lookbehind = true;
@@ -1741,9 +1767,9 @@ inline bool nfa_intersects_interval(const nfa& nfa_regex, const std::string& lo,
     bool has_valid_lookbehind = false;
     if ((nfa_regex.has_lookbehind || nfa_regex.has_neg_lookbehind) && nfa_regex.lookbehind_node) {
       std::map<re_node*, std::pair<int, int>> lb_out;
-      build_nfa(nfa_regex.lookbehind_node, lookbehind_nfa, lb_out);
+      build_nfa(nfa_regex.lookbehind_node.get(), lookbehind_nfa, lb_out);
       if (!lb_out.empty()) {
-        auto [start, accept] = lb_out[nfa_regex.lookbehind_node];
+        auto [start, accept] = lb_out[nfa_regex.lookbehind_node.get()];
         lookbehind_nfa.start = start;
         lookbehind_nfa.set_accepting(accept);
         has_valid_lookbehind = true;
@@ -1907,9 +1933,9 @@ inline nfa build_sub_nfa(re_node* node) {
 
 // nfa_match: full-string match (like std::regex_match — the whole string must match)
 inline bool nfa_match(const nfa& n, const std::string& str) {
-  nfa lb_nfa  = build_sub_nfa(n.lookbehind_node);
-  nfa la_nfa  = build_sub_nfa(n.lookahead_node);
-  nfa nla_nfa = build_sub_nfa(n.neg_lookahead_node);
+  nfa lb_nfa  = build_sub_nfa(n.lookbehind_node.get());
+  nfa la_nfa  = build_sub_nfa(n.lookahead_node.get());
+  nfa nla_nfa = build_sub_nfa(n.neg_lookahead_node.get());
 
   std::set<int> cur = eps_closure(n, {n.start});
 
@@ -1945,9 +1971,9 @@ inline bool nfa_match(const nfa& n, const std::string& str) {
 // nfa_search: substring match (like std::regex_search — pattern may match anywhere)
 // Respects ^ (only tries from position 0) and $ (only accepts at end of string).
 inline bool nfa_search(const nfa& n, const std::string& str) {
-  nfa lb_nfa  = build_sub_nfa(n.lookbehind_node);
-  nfa la_nfa  = build_sub_nfa(n.lookahead_node);
-  nfa nla_nfa = build_sub_nfa(n.neg_lookahead_node);
+  nfa lb_nfa  = build_sub_nfa(n.lookbehind_node.get());
+  nfa la_nfa  = build_sub_nfa(n.lookahead_node.get());
+  nfa nla_nfa = build_sub_nfa(n.neg_lookahead_node.get());
 
   for (size_t start = 0; start <= str.size(); ++start) {
     if (n.has_start_anchor && start != 0) break;
