@@ -609,6 +609,30 @@ test pinning the chosen behavior.
 7. `cppcoro.ARCHIVE/recursive_generator.hpp~` — don't ship emacs backup files;
    delete from the archive move.
 
+**Status (items 1, 2, 3, 6, 7 only — items 4-5 unassigned, depend on F2's
+signature / F8 decision)**: DONE (this commit) —
+`git rm qtl/std20_recursive_generator.hpp.OLD apply_cpp17_to_coro.py
+'cppcoro.ARCHIVE/recursive_generator.hpp~'`; plain `rm qtl/regex_intersect.h`
+(untracked, confirmed via `git ls-files` before removal — the other three
+were tracked). `qtl/string.h`'s `operator()` (~:576-590) had a
+`#if 0 / #elif 0 / #elif 0 / #else / #endif` chain with three dead arms
+(commented-out `p`/`e`-based check, an abandoned Spirit X3 byte-parser
+attempt, and a stray `}}` that only balanced braces opened by the previous
+dead arm); collapsed to just the `#else` body
+(`if( P()!=E() && *P()=='\0' && P()+1!=E() && (unsigned char)*(P()+1)>=0x80 ){`)
+unconditionally, verified the surviving brace nesting is intact (single
+`if` opened here, closed by the pre-existing `}` at the end of the
+function body — no orphaned brace from the deleted `}}` arm).
+Verified: `make all` rebuilds all 8 targets clean, no new errors/warnings.
+`grep` across `makefile`/`*.h`/`*.cpp` for the four deleted paths returns no
+hits (doc mentions in `CODEBASE_GUIDE.md`/this plan are historical, left as
+is per instructions). `string.test.out < /dev/null` behavior compared
+before/after the `string.h` edit by `git stash`-ing just that file, rebuilding,
+and diffing stdout+exit code: byte-identical (`exit=1`, same one-line output)
+in both cases — confirms the `#if 0` deletion is behavior-preserving.
+Did not touch P3 items 4-5 (re_interval.h merge) — out of scope per
+SONNET_FIX_INSTRUCTIONS.md.
+
 ---
 
 ## Suggested sequencing
