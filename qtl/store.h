@@ -2769,6 +2769,33 @@ using namespace lex::literals;
       std::cerr << "§38 MATCH test PASSED (" << match_result.size() << " rows)\n";
     }
 
+    // §38b F3 regression: Xfunc results must not freeze across evaluations
+    // of the same expr node. The bug (tree.h:264 eval() guard narrowed to
+    // `if(!cachevalue)`, combined with Xfunc unconditionally writing
+    // t.cachevalue) meant a function-of-a-column's first computed result
+    // was silently reused for every later evaluation, regardless of the
+    // actual argument — e.g. NUMERIC_TO_STRING(column) would return row 0's
+    // string for every subsequent row. Exercise the *same* expr node (same
+    // mutable cachevalue slot) with two different "row" column vectors,
+    // mirroring how a single predicate instance is reused across rows
+    // during store traversal.
+    {
+      auto fexpr = qtl::expr(qtl::operation(qtl::op::function, std::string("NUMERIC_TO_STRING")),
+                              { qtl::expr(qtl::op::column, std::string("0")) });
+      std::vector<qtl::interval> row1{ qtl::interval(1) };
+      std::vector<qtl::interval> row2{ qtl::interval(2) };
+      auto r1 = fexpr.eval({}, qtl::intvec<lex::scalar>(row1));
+      auto r2 = fexpr.eval({}, qtl::intvec<lex::scalar>(row2));
+      std::stringstream s1, s2;
+      s1 << r1; s2 << r2;
+      std::cerr << "\n§38b F3 test: NUMERIC_TO_STRING(col0) row1=" << s1.str()
+                << " row2=" << s2.str() << "\n";
+      assert( s1.str().find('1') != std::string::npos );
+      assert( s2.str().find('2') != std::string::npos );  // fails if frozen at row1's value
+      assert( s1.str() != s2.str() );
+      std::cerr << "§38b F3 test PASSED\n";
+    }
+
     // §39 F2 regression: MATCH interval pruning vs linear-scan oracle.
     // Xmatch (tree.h) drops the ±ε boundary encoding when passing vertex
     // interval bounds to nfa_intersects_interval, which treats hi as

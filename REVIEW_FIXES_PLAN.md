@@ -79,6 +79,26 @@ every later row.
 **Verify**: query with `NUMERIC_TO_STRING(col0) = ...`-style predicate over ≥2
 rows with different col0; each row must evaluate independently.
 
+**Status**: DONE (this commit, parent 3d0abe5) — restored the eval() guard at
+tree.h:264 to `if( !cachevalue || !v.empty() )` and reworked `Xfunc`
+(tree.h:455-467) to compute into a local and `return` it directly (without
+touching `t.cachevalue`) whenever `v` is non-empty; nullary calls (`v.empty()`)
+still cache as before. Added a regression test (store.h §38b, after §38,
+before F2's §39) that builds one `op::function "NUMERIC_TO_STRING"` expr node
+over `column(0)` and calls `.eval({}, cols)` twice on the *same* node instance
+with two different column vectors (`1`, `2`) — mirrors how a single predicate
+instance is reused across rows during traversal, without touching the shared
+backing store (avoids the cross-test-block row leakage caveat). Confirmed the
+test is meaningful: reverting only `qtl/tree.h` (`git stash`) reproduces the
+bug exactly — both evaluations print `row1="1"_s row2="1"_s` (frozen); with
+the fix, `row1="1"_s row2="2"_s`. Verified via direct clang++ build
+(`-DF2_PENDING`, per SONNET_FIX_INSTRUCTIONS.md): §38b passes, and §39a still
+reports exactly the one pre-existing "hi inclusive, hi matches" KNOWN FAILURE
+— no change to F2's territory. `make all` (no `-DF2_PENDING` yet — that's
+F12) shows all 8 targets compile clean; store.test.out's binary aborts on
+§39a's unconditional assert as expected/pre-existing (F2_PENDING isn't wired
+into the makefile until F12), confirmed identical on the pre-F3 baseline.
+
 ### F4. SQL PRINT silently broken
 Upstream `qtl/tree.h` functab had a `{"PRINT",...}` entry (upstream :473); HEAD's
 functab (tree.h:415) lacks it, but `qtl/sql.h:266` still builds
