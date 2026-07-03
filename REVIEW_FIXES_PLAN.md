@@ -153,6 +153,17 @@ quoted patterns work today.
 **Verify**: parse tests for `a SEARCH b`, `col1 MATCH 'x'`, `col1 MATCH 123`
 (should parse), and `MATCHES`/`SEARCHER` as identifiers (must NOT match keyword).
 
+**Status**: DONE (Fable, 2026-07-03) — kw_cmp_sym x3::symbols<unsigned> table
+(lowercase entries under no_case) inside lexeme[] with the boundary check;
+semantic actions gone. The rule<unsigned> wrapper is retained: parsing into
+the rule's declared attribute collapses what would otherwise be
+variant<unsigned,unsigned> (X3 still doesn't dedupe). Durable regression
+self-test added to expr.h's test main (6 cases, asserted). Verified: all six
+parse cases correct (baseline showed `col1 MATCH 123` parsing as 3 disjoint
+tokens); full suite green; SQL round trip works end-to-end
+(`WHERE col1 MATCH 'a.*'` / `SEARCH 'an'` return correct rows via sql.test.out
+— closes the open SQL-round-trip task from the original SEARCH/MATCH work).
+
 ### F6. Ill-formed alias breaks the tree.h test build
 `qtl/tree.h:1041` — uncommented `using qtl::expr=optree<qtl::interval,intvec<lex::string>>;`
 is ill-formed (alias-declaration cannot use a qualified name) and conflicts with

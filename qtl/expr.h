@@ -583,20 +583,28 @@ CMP_TABLE
 #undef X
   );
 #else
- // cmp_op must be an x3::rule with explicit attribute type unsigned.
- // Using cmp_sym | kw1 | kw2 as a bare alternative creates
- // boost::variant<unsigned,unsigned,unsigned> (X3 does not deduplicate identical
- // types in the alternatives' type sequence).  Wrapping in a rule forces the
- // attribute to unsigned.  The keyword alternatives use _val in their semantic
- // action (making their effective attribute unused_type), so the body ends up
- // with a single non-unused type (unsigned, from cmp_sym) — no variant.
+ // Keyword comparison operators (SQL-style), table-driven like CMP_TABLE.
+ // no_case[] requires the table entries to be lowercase.
+ static struct kw_cmp_sym_ : x3::symbols<unsigned>
+   {
+     kw_cmp_sym_()
+       {
+        add
+          ("search",(unsigned)(int)op::search)
+          ("match",(unsigned)(int)op::match)
+	  ;
+       }
+   }kw_cmp_sym ;
+ // cmp_op keeps an explicit attribute type: X3 does not deduplicate identical
+ // types in an alternative's attribute, so cmp_sym | keyword-table would
+ // otherwise expose variant<unsigned,unsigned>; parsing into the rule's
+ // declared unsigned collapses it.  lexeme[] keeps the phrase skipper from
+ // running between the keyword and its word-boundary check, so
+ // `col1 MATCH 123` parses while `MATCHES` stays an identifier.
  static x3::rule<struct cmp_op_tag, unsigned> const cmp_op{"cmp_op"};
  static auto const cmp_op_def =
-     cmp_sym [ ([](auto& ctx){ _val(ctx) = _attr(ctx); }) ]
-   | (x3::no_case[lit("SEARCH")] >> !alnum >> !lit('_'))
-         [ ([](auto& ctx){ _val(ctx) = (unsigned)(int)op::search; }) ]
-   | (x3::no_case[lit("MATCH")]  >> !alnum >> !lit('_'))
-         [ ([](auto& ctx){ _val(ctx) = (unsigned)(int)op::match; }) ];
+     cmp_sym
+   | x3::lexeme[ x3::no_case[kw_cmp_sym] >> !(alnum|lit('_')) ];
  BOOST_SPIRIT_DEFINE(cmp_op)
 #endif
 static auto const cmp_rule=expr_rule_t{}=
@@ -1073,6 +1081,38 @@ using namespace std::string_literals;
 
 }
 #endif
+
+{ // F5 regression: SEARCH/MATCH keyword operators must parse regardless of
+  // what the right operand starts with (the old `>> !alnum` boundary ran
+  // under the skipper and inspected the operand), must be case-insensitive,
+  // and must not fire inside identifiers (MATCHES, searcher).
+  struct { const char *in, *want; } f5_cases[] = {
+    { "col1 MATCH 123",   "MATCH" },   // alnum-leading operand: was 3 tokens
+    { "a SEARCH b",       "SEARCH" },  // identifier operand
+    { "col1 MATCH 'x'",   "MATCH" },   // quoted operand (worked before too)
+    { "col2 match 'y'",   "MATCH" },   // case-insensitive
+    { "MATCHES",          nullptr },   // identifier, not MATCH + ES
+    { "searcher < 5",     nullptr },   // identifier, not SEARCH + er
+  };
+  int f5_failures = 0;
+  for( auto const &c : f5_cases ){
+    std::string s(c.in);
+    qtl::expr r;
+    auto b = s.begin();
+    boost::spirit::x3::ascii::space_type space_;
+    bool p = phrase_parse( b, s.end(), qtl::start_rule, space_, r );
+    std::string out = p ? r.stringify() : "";
+    bool has_kw = out.find(" MATCH ") != std::string::npos
+               || out.find(" SEARCH ") != std::string::npos;
+    bool ok = c.want ? (p && has_kw) : !has_kw;
+    if( !ok ){
+      ++f5_failures;
+      std::cerr << "F5 parse test FAIL: \"" << c.in << "\" -> \"" << out << "\"\n";
+    }
+  }
+  if( !f5_failures ){ std::cerr << "F5 parse tests PASSED\n"; }
+  assert(f5_failures == 0);
+}
 
 if( argc==1 || argv [1][0] == '<' ){
   std::ifstream in;
