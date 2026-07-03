@@ -1,0 +1,292 @@
+# Review fixes plan — cpp17-on-coro branch (2026-07-02)
+
+Fix plan for the /code-review findings on `upstream/coro...cpp17-on-coro`
+(all findings verifier-CONFIRMED). Ordered by priority; each item states the
+defect, the fix, and how to verify.
+
+*Companion documents: SONNET_FIX_INSTRUCTIONS.md assigns the delegation-safe
+subset with build mechanics; ARCH_RECOMMENDATIONS.md §6–11 (added 2026-07-03)
+are the deeper architectural mechanisms behind these point fixes — read §6
+before F10d, §7 after F3, §10 before F11 long-term.*
+
+---
+
+## P0 — wrong results / crashes / broken features
+
+### F1. recursive_generator swallows exceptions via std::terminate
+`qtl/std20_recursive_generator.hpp:31` — `unhandled_exception() noexcept { std::terminate(); }`.
+The archived cppcoro implementation stored `std::current_exception()` and rethrew
+into the consumer (`m_exception` at cppcoro.ARCHIVE/recursive_generator.hpp:54,
+rethrow at :136 plus `throw_if_exception` in `await_resume`/`operator++`/`begin`).
+
+**Fix** (mirror cppcoro semantics):
+- Add `std::exception_ptr m_exception = nullptr;` to `promise_type`.
+- `unhandled_exception() { m_exception = std::current_exception(); }` (drop `noexcept`-terminate).
+- Add `throw_if_exception()` to promise; call it after resume in `pull()`,
+  `begin()`, `iterator::operator++`, and in the nested-yield awaitable's
+  `await_resume()` so a child's exception rethrows inside the parent frame.
+**Verify**: unit test — generator body that throws; consumer's try/catch must
+receive it (both direct and via a nested `co_yield child`). Do this together
+with F7 (the includes it needs, `<exception>`, arrive here anyway).
+
+### F2. MATCH interval pruning drops inclusive upper bounds → silently missing rows
+`qtl/tree.h:472-473` extract `lo_`/`hi_` via `l()/u().value()` only, discarding the
+±ε `ma()` boundary encoding; `nfa_intersects_interval` (re_and/re_interval.h:1547)
+treats `hi` as exclusive (`lo >= hi → false` at :1549; `prefix >= hi` rejected in
+`prefix_in_range` :1060). A subtree whose *inclusive* upper bound is exactly the
+only matching string prunes to `kleen::F` → rows silently missing.
+
+**Status update (2026-07-03)**: the bug is **latent** — instrumentation shows the
+Xmatch interval branch is *unreachable* from end-to-end queries today (13,698
+Xmatch evaluations over an 1,110-key store, all with point operands; traversal
+never presents interval operands to op::match). So no rows are currently being
+lost, but the branch must be fixed before per-vertex MATCH pruning is ever
+wired into traversal (see F10d). Corollary: the "MATCH has interval pruning"
+claim in DESIGN_NOTES §38 describes code that exists but is inert.
+
+**Regression tests — WRITTEN (store.h §39, after §38)**:
+- §39a (eval-level, red today): drives the interval branch directly through the
+  traversal contract `optexpr::admits(intvec)` with four boundary cases;
+  currently FAILS on `["aa","abc"] inclusive` (returns F — would prune the
+  matching row) and guards the exclusive case against an over-broad fix
+  (forbids T for `["aa","abc")`).
+- §39b (end-to-end safety net, green today): MATCH queries over a 155-key
+  store cross-checked two ways — qtl::test's built-in store-vs-model
+  comparison, plus an independent `nfa_match` oracle (no matching key row may
+  be missing; every returned row must match).
+- The strict assert is gated: builds define `-DF2_PENDING` to tolerate the
+  known §39a failure. **The F2 fix must delete the F2_PENDING gate** (make the
+  assert unconditional).
+
+**Fix**: thread boundary openness through:
+- Extend `nfa_intersects_interval(const nfa&, lo, hi, bool lo_strict, bool hi_strict)`
+  (and `prefix_in_range`) to honor closed bounds: when `hi_closed`, accept
+  `prefix == hi` / strings equal to `hi`; when `lo_strict`, reject `== lo`.
+- In `Xmatch`, derive the flags from `v[0].l().ma()` / `v[0].u().ma()` the same
+  way NUMERIC_TO_STRING does at tree.h:431-435 (`(lim)x.u().ma()==infi ? "<" : "<="`).
+**Verify**: build store test *without* `-DF2_PENDING`; §39a and §39b must pass.
+
+### F3. Function results frozen across rows (Xfunc cache + weakened eval guard)
+`qtl/tree.h:264` guard narrowed from upstream's `if( !cachevalue || !v.empty() )`
+to `if( !cachevalue )`, while `Xfunc` (tree.h:446) now writes
+`t.cachevalue = (p->second)(v)`. First row's function result is returned for
+every later row.
+
+**Fix** (put the policy back in the shared mechanism, not per-op):
+- Restore the eval guard: `if( !cachevalue || !v.empty() )` at tree.h:264.
+- In `Xfunc`, compute into a local and return it without touching `cachevalue`
+  when `v` is non-empty (cache only nullary calls, if at all).
+**Verify**: query with `NUMERIC_TO_STRING(col0) = ...`-style predicate over ≥2
+rows with different col0; each row must evaluate independently.
+
+### F4. SQL PRINT silently broken
+Upstream `qtl/tree.h` functab had a `{"PRINT",...}` entry (upstream :473); HEAD's
+functab (tree.h:415) lacks it, but `qtl/sql.h:266` still builds
+`qtl::expr(operation(op::function,"PRINT"s),v)` — eval hits the
+`unknown function` path and returns null.
+
+**Fix**: restore the `PRINT` entry from `git show upstream/coro:qtl/tree.h`
+(print args to stdout, return as before).
+**Verify**: sql test script containing `PRINT expr;` produces output again.
+
+### F5. SEARCH/MATCH parse rejects operands starting alphanumeric
+`qtl/expr.h:596-599` — the keyword boundary `>> !alnum >> !lit('_')` runs under
+the phrase skipper, so `a SEARCH b` / `col1 MATCH 123` skip the space and the
+negative lookahead inspects the *operand's* first char → parse fails. Only
+quoted patterns work today.
+
+**Fix** — do together with F10a (removes the variant workaround too):
+- Replace the two hand-written alternatives with a keyword symbols table:
+  ```c++
+  x3::symbols<unsigned> kw_cmp_sym;   // "SEARCH" -> op::search, "MATCH" -> op::match
+  auto kw_cmp = x3::lexeme[ x3::no_case[kw_cmp_sym] >> !(x3::alnum | x3::char_('_')) ];
+  static auto const cmp_op_def = cmp_sym | kw_cmp;   // both attrs unsigned → no variant
+  ```
+  `lexeme[]` keeps the skipper out between keyword and boundary check; a single
+  `unsigned` attribute on both alternatives removes the
+  `variant<unsigned,unsigned,unsigned>` workaround and its 14-line comment.
+**Verify**: parse tests for `a SEARCH b`, `col1 MATCH 'x'`, `col1 MATCH 123`
+(should parse), and `MATCHES`/`SEARCHER` as identifiers (must NOT match keyword).
+
+### F6. Ill-formed alias breaks the tree.h test build
+`qtl/tree.h:1041` — uncommented `using qtl::expr=optree<qtl::interval,intvec<lex::string>>;`
+is ill-formed (alias-declaration cannot use a qualified name) and conflicts with
+the existing `qtl::expr`. Active whenever tree.h compiles as top-level TU
+(`__INCLUDE_LEVEL__ < 1+defined TEST_H` gate).
+
+**Fix**: delete the line (restore upstream's commented state). If a
+string-interval expr is wanted for tests, name it differently inside namespace
+qtl: `using expr_str = optree<interval, intvec<lex::string>>;`.
+**Verify**: `make tree.test.out` (or the -DTEST_H syntax-only equivalent) compiles.
+
+---
+
+## P1 — robustness / build / test infrastructure
+
+### F7. std20_recursive_generator.hpp not self-sufficient
+Uses `std::exchange/addressof/remove_reference_t/input_iterator_tag/terminate`
+with only `<coroutine>` + `<cassert>` included; `#include "qtl/generator.h"`
+alone fails to compile (verified).
+
+**Fix**: add `<exception>`, `<utility>`, `<memory>`, `<type_traits>`,
+`<iterator>`, `<cstddef>`.
+**Verify**: `clang++ -std=c++20 -fsyntax-only` on a TU containing only the include.
+
+### F8. WARN/TRACE gutted to unconditional no-ops
+`qtl/out.h:46-49` — previously `WARN(x) x` by default (overridable `#ifndef`) and
+`TRACE(x) x` under `-DDEBUG`. Now all empty unconditionally: store/mirror
+divergence diagnostics (store.h:2066-2089 `srows != mrows` etc.) vanish, DEBUG
+builds get no tracing, and the unguarded `#define WARN(x)` breaks `-DWARN=`
+command-line overrides. (All WARN bodies are pure `std::cerr` output — no side
+effects were lost, so restoring is safe.)
+
+**Fix**: restore the conditional structure:
+```c++
+#ifdef DEBUG
+#define TRACE(x) x
+#endif
+#ifndef TRACE
+#define TRACE(x)
+#endif
+#define NOTRACE(x)
+#ifndef WARN
+#define WARN(x) x
+#endif
+```
+If specific TRACE bodies no longer compile under C++20, fix those bodies (they
+are the real incompatibility, and they're dead until -DDEBUG anyway).
+**Verify**: normal build + `-DDEBUG` build both compile; force a store/mirror
+divergence in a test and confirm the WARN prints.
+
+### F9. ODR hazard: non-inline definitions in re_interval.h, included by tree.h
+`qtl/tree.h:13` includes `../re_and/re_interval.h`, whose free functions
+(`regex_to_nfa` :960/:964, `nfa_intersects_interval` :1547, `nfa_match` :1909,
+`nfa_search` :1947, plus helpers) are non-inline namespace-scope definitions in
+a header — link errors for any multi-TU consumer (current single-TU test.cpp
+builds just don't trigger it).
+
+**Fix**:
+- Short term: mark every non-template free function definition in
+  re_interval.h `inline`.
+- Medium term: promote the regex engine out of the re_and scratch directory
+  into `qtl/` (e.g. `qtl/re_interval.h`) so a core header doesn't depend on a
+  directory full of experiments; keep `re_and/` as tests only.
+**Verify**: two-TU link test that includes qtl/tree.h from both.
+
+### F10. Per-evaluation regex compilation, NFA leak, SEARCH never prunes
+`qtl/tree.h:463/474/480` call `qtl::regex_to_nfa(pat_)` on every row/vertex
+evaluation; `struct nfa` (re_interval.h:531) owns raw `re_node*` with no
+destructor → every compile leaks; `nfa_match`/`nfa_search` also rebuild
+lookaround sub-NFAs per call (:1910-1912, :1948-1950); `Xsearch` returns
+`V(nullptr)` for interval operands (tree.h:459) so SEARCH never prunes subtrees.
+
+**Fix** (in order):
+a. **Parser altitude** — covered by F5's symbols-table rework.
+b. **Ownership**: hold the parse tree via `std::shared_ptr<re_node>` (nfa is
+   copied around; shared_ptr is the low-risk choice) or add a destructor +
+   make nfa move-only.
+c. **Compile once**: cache the compiled `nfa` keyed by pattern string — either
+   a `mutable std::optional<std::pair<std::string,nfa>>` slot in the operation
+   node (analogous to `cachevalue`, keyed because v[1] can in principle vary)
+   or a static map. Sub-NFAs: build lookbehind/lookahead/neg-lookahead once in
+   `regex_to_nfa` and store as `nfa` members so `nfa_match`/`nfa_search` just
+   reference them.
+d. **SEARCH pruning**: implement the interval case of `Xsearch` by reusing
+   Xmatch's pruning — `SEARCH pat` ≡ `MATCH .*pat.*` (concatenate implicit
+   `.*` or add an `anchored` flag to one shared eval routine; also collapses
+   the duplicated Xsearch/Xmatch and stri_search/stri_match pairs).
+**Verify**: existing re_and tests + store MATCH/SEARCH tests still pass; ASAN
+build (`%.asan.test.out`) shows no leak on a repeated-MATCH query; add a perf
+sanity check (N-row scan compiles the pattern once).
+
+### F11. dedup_search materializes every distinct row (new in this branch)
+`qtl/store.h:1884` — `std::set<qtl::row> seen` local to the per-query coroutine,
+wired into the `lval` iterator at :1658. Upstream iterated `search_vertex`
+directly. Dedup is *required* (DAG index → duplicate paths), but this
+implementation holds all distinct rows in memory, defeating streaming.
+
+**Fix** (staged):
+- Short term: store a compact digest of the encoded row (the memcmp-ordered
+  encoding is already canonical bytes — hash it) instead of full `qtl::row`
+  copies; `std::unordered_set<uint64_t>` (accepting theoretical collision) or
+  the full encoded string in a `std::unordered_set<std::string>` if collisions
+  are unacceptable.
+- Long term: canonical-path traversal dedup (yield a row only when reached via
+  its canonical facet ordering — DESIGN_NOTES §31), which needs no per-query set.
+**Verify**: store.test.out + model-comparison fuzz still agree (dedup still
+correct); memory stays bounded on a large duplicate-heavy scan.
+
+### F12. Makefile regressions: lost header deps, lost test/fuzz-replay harness
+- Explicit prerequisites (`store.test.out: qtl/number.h qtl/tree.h ...`,
+  `interval.test.out: ...`) were dropped for a generic
+  `%.test.out: qtl/%.h qtl/out.h qtl/string.h` → editing tree.h doesn't rebuild
+  store.test.out; stale binaries "pass".
+- The `tests:` aggregate and `%.test.log` corpus-replay rule (shuffle
+  `$(FDIR)/%.in/*`, tee log) were deleted (a copy survives only in
+  Makefile.simple); `fuzz/store.in/cut` corpus seed was deleted outright.
+
+**Fix**:
+- Use compiler-generated deps instead of hand-lists: add `-MMD -MP` to the
+  compile recipe and `-include $(wildcard *.d)` — more robust than restoring
+  the manual prerequisite lines.
+- Restore `tests:` and `%.test.log` replay rules from upstream/coro makefile;
+  restore `fuzz/store.in/cut` (`git checkout upstream/coro -- fuzz/store.in/cut`).
+- Fold Makefile.simple into makefile with `CXXSTD ?= -std=c++20`
+  (`make CXXSTD=-std=c++17` replaces the whole duplicate file); the two have
+  already drifted (SPLIT perl quote placement differs).
+**Verify**: `touch qtl/tree.h && make store.test.out` rebuilds; `make tests`
+replays the corpus.
+
+---
+
+## P2 — decisions needed / semantic changes to ratify
+
+### F13. Chained-comparison expr rewriting removed (confirmed semantic change)
+Upstream tree.h (~:1071-1115) rewrote `lo < col < hi` on expr into
+`lo<col && col<hi` and provided `template<class L>` non-expr-left overloads;
+HEAD (:1004-1021) has plain two-expr X-macro overloads. No in-tree caller was
+found relying on chaining, but any external/test code using it now silently
+gets `less(less(lo,col),hi)`.
+
+**Action**: decide — restore the chain-rewriting overloads from upstream, or
+ratify the removal and document it in DESIGN_NOTES.md (the `lo <= x::x < hi`
+interval notation is the sanctioned form). Either way, add a static_assert or
+test pinning the chosen behavior.
+
+---
+
+## P3 — cleanup (all confirmed, low risk)
+
+1. Delete `qtl/std20_recursive_generator.hpp.OLD` (git history preserves it).
+2. Delete `apply_cpp17_to_coro.py` (spent one-shot; its patterns no longer
+   match HEAD and a rerun on the wrong revision would rewrite files).
+3. Delete untracked `qtl/regex_intersect.h` (brute-force 26^10 enumeration,
+   included by nothing; the real mechanism is nfa_intersects_interval).
+4. re_interval.h internal duplication:
+   - `regex_intersects_interval` (:1322) should parse-to-nfa and delegate to
+     `nfa_intersects_interval` (:1547) — note the string version returns
+     `optional<bool>` (nullopt = lookahead uncertainty) vs the nfa version's
+     `bool`; unify on `optional<bool>` while merging.
+   - Collapse the two `eval_lookahead` overloads (:1166 suffix-based — now
+     dead, :1264 position-based — the live one); they have already diverged.
+5. Drop the migrated TRACE/NOTRACE scaffold lines in qtl/lattice.h (dead in
+   every build config) — or keep them if F8 restores TRACE under -DDEBUG and
+   they're wanted; decide alongside F8.
+6. `qtl/string.h:578` — delete the all-disabled `#if 0/#elif 0` chain (keep the
+   `#else` body) rather than maintaining its spelling.
+7. `cppcoro.ARCHIVE/recursive_generator.hpp~` — don't ship emacs backup files;
+   delete from the archive move.
+
+---
+
+## Suggested sequencing
+
+1. **F6, F7, F4, F8** — small, independent, unblock builds/diagnostics (~1 session).
+2. **F3, F5** (+F10a parser rework), **F2** — the three query-correctness bugs;
+   each needs a regression test first.
+3. **F1** — generator exception propagation (test-first; touches all traversal).
+4. **F12** — makefile deps + test/fuzz replay restoration, then run the full
+   replay to validate steps 1-3.
+5. **F9, F10b-d, F11** — ODR/inline pass, nfa ownership + caching + SEARCH
+   pruning, dedup memory.
+6. **F13 decision, P3 cleanup batch** — last, in one sweep.

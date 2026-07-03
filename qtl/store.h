@@ -2769,6 +2769,108 @@ using namespace lex::literals;
       std::cerr << "§38 MATCH test PASSED (" << match_result.size() << " rows)\n";
     }
 
+    // §39 F2 regression: MATCH interval pruning vs linear-scan oracle.
+    // Xmatch (tree.h) drops the ±ε boundary encoding when passing vertex
+    // interval bounds to nfa_intersects_interval, which treats hi as
+    // exclusive — a subtree whose inclusive upper bound is exactly a matching
+    // string gets pruned and its rows silently vanish from results.
+    // Oracle: nfa_match over every inserted key (same predicate Xmatch applies
+    // to point values), so store results must equal the linear scan exactly.
+    // Until the F2 fix lands this reports KNOWN FAILURE without aborting;
+    // the F2 fix must make the assert unconditional (remove F2_PENDING).
+    {
+      int f2_failures = 0;
+
+      // (a) Eval-level: exercise the Xmatch interval branch directly through
+      // the traversal contract, optexpr::admits(per-column intervals).
+      // As of 2026-07 no end-to-end query reaches this branch (traversal only
+      // ever presents point operands — verified by instrumentation), so this
+      // is the only test that pins its semantics before pruning is wired in.
+      {
+        auto match_expr = qtl::expr(qtl::op::match, {
+          qtl::expr(qtl::op::column, std::string("0")),
+          qtl::expr(qtl::op::lit, std::string("abc"))
+        });
+        struct icase { qtl::interval iv; qtl::kleen forbid; const char *why; };
+        const icase cases[] = {
+          // inclusive hi == the only matching string: F here silently drops rows
+          { "aa"_s <= x::x <= "abc"_s, qtl::kleen::F, "hi inclusive, hi matches" },
+          // matching string strictly inside: must never be F
+          { "ab"_s <= x::x <= "abd"_s, qtl::kleen::F, "match interior" },
+          // inclusive lo == the only matching string
+          { "abc"_s <= x::x <= "abz"_s, qtl::kleen::F, "lo inclusive, lo matches" },
+          // exclusive hi == the only matching string: T/U would be a
+          // wrong-direction fix (must stay prunable); F expected, forbid T
+          { "aa"_s <= x::x < "abc"_s, qtl::kleen::T, "hi exclusive, hi matches" },
+        };
+        for( const auto &c : cases ){
+          std::vector<qtl::interval> ivv{c.iv};
+          qtl::kleen k = qtl::optexpr<qtl::interval,qtl::intvec<lex::scalar>>(match_expr)
+                      .admits(qtl::intvec<lex::scalar>(ivv));
+          std::cerr << "§39a MATCH 'abc' admits " << c.iv << " = " << k << "\n";
+          if( k == c.forbid ){
+            ++f2_failures;
+            std::cerr << "§39a FAIL (" << c.why << "): got " << k << "\n";
+          }
+        }
+      }
+
+      // (b) End-to-end model comparison: qtl::test cross-checks store against
+      // the linear-scan model internally; on top of that, verify against an
+      // independent nfa_match oracle. The backing store is shared across the
+      // qtl::test instances above, so check both directions relative to our
+      // keys instead of set equality: no key row may go missing (the F2
+      // pruning failure mode), and every returned row must actually match
+      // (point-semantics check).
+      qtl::test bpl;
+      std::vector<std::string> keys;
+      for(char a='a';a<='e';++a){
+        keys.push_back(std::string{a});
+        for(char b='a';b<='e';++b){
+          keys.push_back(std::string{a,b});
+          for(char c='a';c<='e';++c){
+            keys.push_back(std::string{a,b,c});
+          }
+        }
+      }
+      for( const auto &k : keys ){
+        bpl[qtl::row()] = qtl::row{lex::string(k)};
+      }
+
+      for( std::string pat : {"abc", "eee", "ab.", ".*c", "b.*", "c*"} ){
+        auto match_expr = qtl::expr(qtl::op::match, {
+          qtl::expr(qtl::op::column, std::string("0")),
+          qtl::expr(qtl::op::lit, pat)
+        });
+        std::set<qtl::row> got;
+        for( auto r : bpl[match_expr] ){ got.insert(r); }
+        auto n = qtl::regex_to_nfa(pat);
+        for( const auto &k : keys ){        // no matching key row may be missing
+          if( qtl::nfa_match(n, k) && !got.count(qtl::row{lex::string(k)}) ){
+            ++f2_failures;
+            std::cerr << "§39b MATCH '" << pat << "' missing: " << k << "\n";
+          }
+        }
+        for( const auto &r : got ){         // every returned row must match
+          if( r.size()==1 && !qtl::nfa_match(n, (std::string)r[0]) ){
+            ++f2_failures;
+            std::cerr << "§39b MATCH '" << pat << "' spurious: " << r << "\n";
+          }
+        }
+      }
+
+      if( f2_failures ){
+        std::cerr << "§39 F2 regression: " << f2_failures << " failure(s)\n";
+      }else{
+        std::cerr << "§39 F2 regression test PASSED\n";
+      }
+#ifndef F2_PENDING
+      assert(f2_failures == 0);
+#else
+      if( f2_failures ){ std::cerr << "§39 KNOWN FAILURE (F2 fix pending)\n"; }
+#endif
+    }
+
     exit(0);
   }
 #endif
