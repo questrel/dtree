@@ -250,7 +250,48 @@ the set) is a separate decision after fuzz soak — not in this batch.**
     exit 0; `make check` builds and runs all 9 including re_interval, all
     green; full regression gate (8 binaries' exit codes, store.test.out
     §41, `printf "" | expr.test.out`) unchanged.
-  - A4: pending
+  - A4: DONE dcc485a — both merges applied, no behavior change (byte-for-byte
+    verified). (1) `regex_intersects_interval`'s ~215-line BFS now delegates
+    to `nfa_intersects_interval` for the yes/no decision instead of
+    re-implementing it. Added a forward declaration of
+    `nfa_intersects_interval` (default args `lo_closed=true, hi_closed=false`
+    moved there; the out-of-line definition's params are now unqualified to
+    avoid a duplicate-default-argument error) so the earlier
+    `regex_intersects_interval` can call it. The nullopt-uncertainty mapping
+    was derived empirically (a scratch probe compared old-BFS vs
+    delegating-candidate output for all 27 `re_interval_test.cpp` cases)
+    rather than assumed:
+      - `has_backref` short-circuits to `true` before running any BFS
+        (RE_INTERVAL_DOC.md's documented backreference contract: "any regex
+        with backreferences returns true"). This was necessary because
+        `nfa_intersects_interval`'s `has_partial` fallback additionally
+        requires the accepting string to be in `[lo,hi)`
+        (re_interval.h "Simple path" section, ~line 1907), while the old
+        `regex_intersects_interval` fallback did not require that for
+        backreferences — an empirical difference caught by the probe (3 of
+        31 probed cases differed before adding this line: `(a)\1` and
+        `(ab)\1` against intervals where only a truncated/non-consuming
+        prefix, not the full literal, was in range).
+      - Otherwise: run `nfa_intersects_interval`; if it returns `true` AND
+        the pattern has (positive or negative) lookahead, downgrade to
+        `nullopt` (continuation past the interval is unverifiable); a
+        `false` stays `false` (no candidate in range at all is unambiguous
+        regardless of lookahead — this is the A3 finding).
+      `nfa_intersects_interval` itself is unchanged (still returns bare
+      `bool`, per the plan's explicit "keep it bool" instruction).
+      (2) Deleted the dead 3-arg `eval_lookahead(nfa,suffix,bool)` overload
+      (confirmed zero callers via grep across the whole file; the live
+      4-arg `eval_lookahead(nfa,current_str,pos,full_str)` used by
+      nfa_match/nfa_search is untouched).
+    Verify: byte-for-byte diff of full `re_interval_test.cpp` stdout
+    (54 lines) before vs. after — identical, exit 0 both; store.test.out
+    §38/§39 output identical; `make check` green (all 9 entries);
+    full 8-binary regression gate green. Two-TU link check (two TUs each
+    `#include qtl/tree.h`, linked): found 48 pre-existing duplicate-symbol
+    errors unrelated to re_interval.h (lex::number/qtl::optree free
+    operators elsewhere not marked inline) — identical 48, same symbol set,
+    on both the pre-A4 and post-A4 tree; A4 introduced zero new duplicates.
+    This pre-existing issue is out of scope for A4 and not fixed here.
 - Batch B: pending
 - Batch C: pending (C1 report gate)
 - Batch D: pending (report gate)
