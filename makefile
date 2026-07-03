@@ -33,6 +33,33 @@ all: out.test.out string.test.out container.test.out number.test.out interval.te
 # checked-in fuzz/store.in/cut seed.
 tests: out.test.log string.test.log container.test.log number.test.log interval.test.log expr.test.log sql.test.log store.test.log
 
+# check: manifest-driven smoke test. tests-manifest lists "<name> <exit-code>"
+# pairs, one per line; each name must have a %.test.out rule (built via the
+# generic pattern rule below, or a dedicated rule such as re_interval's).
+# check depends on every listed binary as a normal make prerequisite, so
+# deleting one causes it to be rebuilt; a manifest entry with no matching
+# rule makes `make check` fail loudly at prerequisite-resolution time
+# ("No rule to make target ..."), before any recipe runs.
+CHECK_NAMES := $(shell cut -d' ' -f1 tests-manifest)
+
+check: $(addsuffix .test.out,$(CHECK_NAMES))
+	@fail=0; \
+	while read -r name code; do \
+	  [ -z "$$name" ] && continue; \
+	  bin="$$name.test.out"; \
+	  ./$$bin < /dev/null > /dev/null 2>&1; \
+	  actual=$$?; \
+	  if [ "$$actual" != "$$code" ]; then \
+	    echo "check: FAIL $$name expected exit $$code got $$actual" >&2; \
+	    fail=1; \
+	  else \
+	    echo "check: OK $$name (exit $$code)"; \
+	  fi; \
+	done < tests-manifest; \
+	if [ $$fail -ne 0 ]; then echo "check: FAILED"; exit 1; fi
+	$(MAKE) tests
+	@echo "check: PASSED"
+
 %.test.log: %.test.out $(FDIR)/%.in/aa
 	perl -MList::Util=shuffle -e 'print shuffle <>' $(FDIR)/$(*F).in/* | tee $(*F).test.in | ./$(*F).test.out 2>&1 | tee $@
 
@@ -106,4 +133,4 @@ help:
 
 -include $(wildcard *.d)
 
-.PHONY: all tests clean cleanlog info help
+.PHONY: all tests check clean cleanlog info help

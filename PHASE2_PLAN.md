@@ -199,7 +199,20 @@ the set) is a separate decision after fuzz soak — not in this batch.**
 - Anything BLOCKED gets folded back into this plan with findings inline.
 
 ## Status
-- Batch A: pending
+- Batch A: in progress
+  - A1: pending
+  - A2: DONE 42f861e — added `tests-manifest` (8 lines, `<name> <exit-code>`)
+    and a `check:` target in `makefile` that depends on
+    `$(addsuffix .test.out,$(CHECK_NAMES))` (rebuilds missing/deleted
+    binaries via normal make prerequisites), runs each with `< /dev/null`
+    and compares exit codes from the manifest, then runs `tests`. A
+    manifest entry with no build rule fails at prerequisite-resolution
+    time (`No rule to make target ...`, make exit 2) before any recipe
+    runs — verified with a `bogus 0` line appended then removed. Verified:
+    `make check` passes; `rm store.test.out && make check` rebuilds it and
+    still passes; bogus-name append fails loudly, manifest restored.
+- A3: pending
+  - A4: pending
 - Batch B: pending
 - Batch C: pending (C1 report gate)
 - Batch D: pending (report gate)
