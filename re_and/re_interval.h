@@ -577,7 +577,7 @@ struct nfa {
  * @param states Initial set of states
  * @return Set of states in the epsilon closure
  */
-std::set<int> eps_closure(const nfa& nfa, const std::set<int>& states) {
+inline std::set<int> eps_closure(const nfa& nfa, const std::set<int>& states) {
   std::set<int> result = states;
   std::queue<int> q;
   for (int s : states) q.push(s);
@@ -598,7 +598,7 @@ std::set<int> eps_closure(const nfa& nfa, const std::set<int>& states) {
  * @param c Character to transition on
  * @return Set of states reachable after consuming character c
  */
-std::set<int> move(const nfa& nfa, const std::set<int>& states, char c) {
+inline std::set<int> move(const nfa& nfa, const std::set<int>& states, char c) {
   std::set<int> result;
   for (int s : states) {
     if (s < 0 || s >= (int)nfa.states.size()) continue;
@@ -616,7 +616,7 @@ std::set<int> move(const nfa& nfa, const std::set<int>& states, char c) {
  * @param nfa NFA being built (modified in place)
  * @param out Map from parse nodes to their (start, accept) state pairs
  */
-void build_nfa(re_node* node, nfa& n, std::map<re_node*, std::pair<int, int>>& out) {
+inline void build_nfa(re_node* node, nfa& n, std::map<re_node*, std::pair<int, int>>& out) {
   if (!node) return;
   
   if (node->t == re_node::ANCHOR_START) {
@@ -927,7 +927,7 @@ void build_nfa(re_node* node, nfa& n, std::map<re_node*, std::pair<int, int>>& o
   }
 }
 
-void delete_re_node(re_node* node) {
+inline void delete_re_node(re_node* node) {
   if (!node) return;
   delete_re_node(node->left);
   delete_re_node(node->right);
@@ -957,11 +957,11 @@ void delete_re_node(re_node* node) {
  */
 nfa regex_to_nfa(const std::string& re, std::regex_constants::syntax_option_type opt);
 
-nfa regex_to_nfa(const std::string& re) {
+inline nfa regex_to_nfa(const std::string& re) {
   return regex_to_nfa(re, std::regex::ECMAScript);
 }
 
-nfa regex_to_nfa(const std::string& re, std::regex_constants::syntax_option_type opt) {
+inline nfa regex_to_nfa(const std::string& re, std::regex_constants::syntax_option_type opt) {
   if (opt == 0) opt = std::regex::ECMAScript;
   nfa n;
   if (re.empty()) { int s = n.add_state(); int e = n.add_state(); n.add_eps(s, e); n.set_accepting(e); return n; }
@@ -1055,7 +1055,7 @@ nfa regex_to_nfa(const std::string& re, std::regex_constants::syntax_option_type
  * @param hi Upper bound of interval (exclusive)
  * @return true if prefix could still lead to a string in [lo, hi)
  */
-bool prefix_in_range(const std::string& prefix, const std::string& lo, const std::string& hi) {
+inline bool prefix_in_range(const std::string& prefix, const std::string& lo, const std::string& hi) {
   if (lo.empty() && hi.empty()) return true;
   if (!hi.empty() && prefix >= hi) return false;
   if (prefix.size() < lo.size()) {
@@ -1091,7 +1091,7 @@ inline std::optional<bool> regex_intersects_interval(const std::string& re, cons
  * @param negative If true, this is a negative lookbehind (?<!...)
  * @return true if lookbehind passes
  */
-bool eval_lookbehind(const nfa& lookbehind_nfa, const std::string& prefix, bool negative) {
+inline bool eval_lookbehind(const nfa& lookbehind_nfa, const std::string& prefix, bool negative) {
   // For negative lookbehind with empty prefix: nothing precedes start = PASS
   // For positive lookbehind with empty prefix: nothing to match = FAIL
   if (prefix.empty()) {
@@ -1163,7 +1163,7 @@ bool eval_lookbehind(const nfa& lookbehind_nfa, const std::string& prefix, bool 
  * @param negative If true, this is a negative lookahead (?!...)
  * @return true if lookahead passes
  */
-bool eval_lookahead(const nfa& lookahead_nfa, const std::string& suffix, bool negative) {
+inline bool eval_lookahead(const nfa& lookahead_nfa, const std::string& suffix, bool negative) {
   // For negative lookahead with empty suffix: nothing after current position = PASS (usually)
   // For positive lookahead with empty suffix: nothing to match = FAIL
   if (suffix.empty()) {
@@ -1230,7 +1230,7 @@ bool eval_lookahead(const nfa& lookahead_nfa, const std::string& suffix, bool ne
 /**
  * @brief Check if character is a word character (alphanumeric or underscore)
  */
-bool is_word_char(char c) {
+inline bool is_word_char(char c) {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
 }
 
@@ -1238,7 +1238,7 @@ bool is_word_char(char c) {
  * @brief Check if word boundary exists between prev_char and next_char
  * Word boundary: transition between word and non-word character
  */
-bool has_word_boundary(char prev_char, char next_char) {
+inline bool has_word_boundary(char prev_char, char next_char) {
   bool prev_is_word = is_word_char(prev_char);
   bool next_is_word = is_word_char(next_char);
   return prev_is_word != next_is_word;
@@ -1247,7 +1247,7 @@ bool has_word_boundary(char prev_char, char next_char) {
 /**
  * @brief Check if there's a non-word boundary (inside a word or between two non-words)
  */
-bool has_nonword_boundary(char prev_char, char next_char) {
+inline bool has_nonword_boundary(char prev_char, char next_char) {
   bool prev_is_word = is_word_char(prev_char);
   bool next_is_word = is_word_char(next_char);
   return prev_is_word == next_is_word;
@@ -1261,7 +1261,7 @@ bool has_nonword_boundary(char prev_char, char next_char) {
  * @param full_str The full string we're testing against the interval
  * @return true if lookahead matches
  */
-bool eval_lookahead(const nfa& lookahead_nfa, const std::string& current_str, size_t pos, const std::string& full_str) {
+inline bool eval_lookahead(const nfa& lookahead_nfa, const std::string& current_str, size_t pos, const std::string& full_str) {
   // Try to match the lookahead pattern starting at position 'pos' in full_str
   // We don't consume characters - we just check if the pattern matches
   std::string suffix = full_str.substr(pos);
@@ -1319,7 +1319,7 @@ bool eval_lookahead(const nfa& lookahead_nfa, const std::string& current_str, si
   return false;
 }
 
-std::optional<bool> regex_intersects_interval(const std::string& re, const std::string& lo, const std::string& hi, 
+inline std::optional<bool> regex_intersects_interval(const std::string& re, const std::string& lo, const std::string& hi, 
                                std::regex_constants::syntax_option_type opt) {
   if (lo >= hi) return false;
   if (re.empty()) return false;
@@ -1544,7 +1544,7 @@ std::optional<bool> regex_intersects_interval(const std::string& re, const std::
  * @param hi Upper bound of interval (exclusive)
  * @return true if there exists a string in the intersection
  */
-bool nfa_intersects_interval(const nfa& nfa_regex, const std::string& lo, const std::string& hi) {
+inline bool nfa_intersects_interval(const nfa& nfa_regex, const std::string& lo, const std::string& hi) {
   // empty hi means +infinity; only skip if interval is genuinely empty
   if (!hi.empty() && lo >= hi) return false;
   
@@ -1892,7 +1892,7 @@ bool nfa_intersects_interval(const nfa& nfa_regex, const std::string& lo, const 
 }
 
 // Build a helper NFA from a parse-tree node stored inside a parent NFA.
-nfa build_sub_nfa(re_node* node) {
+inline nfa build_sub_nfa(re_node* node) {
   nfa out;
   if (!node) return out;
   std::map<re_node*, std::pair<int,int>> map;
@@ -1906,7 +1906,7 @@ nfa build_sub_nfa(re_node* node) {
 }
 
 // nfa_match: full-string match (like std::regex_match — the whole string must match)
-bool nfa_match(const nfa& n, const std::string& str) {
+inline bool nfa_match(const nfa& n, const std::string& str) {
   nfa lb_nfa  = build_sub_nfa(n.lookbehind_node);
   nfa la_nfa  = build_sub_nfa(n.lookahead_node);
   nfa nla_nfa = build_sub_nfa(n.neg_lookahead_node);
@@ -1944,7 +1944,7 @@ bool nfa_match(const nfa& n, const std::string& str) {
 
 // nfa_search: substring match (like std::regex_search — pattern may match anywhere)
 // Respects ^ (only tries from position 0) and $ (only accepts at end of string).
-bool nfa_search(const nfa& n, const std::string& str) {
+inline bool nfa_search(const nfa& n, const std::string& str) {
   nfa lb_nfa  = build_sub_nfa(n.lookbehind_node);
   nfa la_nfa  = build_sub_nfa(n.lookahead_node);
   nfa nla_nfa = build_sub_nfa(n.neg_lookahead_node);

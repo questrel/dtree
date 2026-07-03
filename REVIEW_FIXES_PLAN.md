@@ -245,6 +245,38 @@ builds just don't trigger it).
   directory full of experiments; keep `re_and/` as tests only.
 **Verify**: two-TU link test that includes qtl/tree.h from both.
 
+**Status**: DONE (this commit, parent b34f7ae) — marked all 18 non-template
+free-function *definitions* in `re_and/re_interval.h` `inline`:
+`eps_closure`, `move`, `build_nfa`, `delete_re_node`, `regex_to_nfa` (both
+overloads, :960/:964), `prefix_in_range`, `eval_lookbehind`, `eval_lookahead`
+(both overloads — suffix-based :1166 and position-based :1264),
+`is_word_char`, `has_word_boundary`, `has_nonword_boundary`,
+`regex_intersects_interval` (the 4-arg definition at :1322 — the 3-arg
+forwarder at :1083 was already `inline`), `nfa_intersects_interval`,
+`build_sub_nfa`, `nfa_match`, `nfa_search`. Left forward declarations (e.g.
+:958, :1080) unmarked, matching the pre-existing `regex_intersects_interval`
+convention at :1083 (inline only needs to appear on the definition actually
+odr-used, which every TU sees via the header). No file moves, no dedup
+merging (P3-4/F2 territory, out of scope). Verified with the plan's two-TU
+link test (two scratch `.cpp` files each `#include "qtl/tree.h"`, compiled
+and linked separately, both under `/tmp`, not committed): comparing the
+linker's duplicate-symbol list before vs. after the fix shows the fix
+removed exactly the 18 re_interval.h symbols above (confirmed via `comm` on
+sorted duplicate-symbol lists) and zero others; ~45 unrelated pre-existing
+duplicate symbols remain from other headers (number.h/string.h/tree.h/out.h
+free operators etc.) — those are outside F9's scope (`re_and/re_interval.h`
+ONLY per SONNET_FIX_INSTRUCTIONS.md) and unaffected by this change either
+way. Also built and ran `re_and/re_interval_test.cpp` and attempted
+`re_and/fuzz_test.cpp`: `re_interval_test` runs and prints "All tests: FAIL"
+— confirmed byte-identical to the pre-fix baseline (`git stash` comparison),
+i.e. a pre-existing failure unrelated to this change. `fuzz_test.cpp` fails
+to compile with 4 "no viable conversion from std::optional<bool> to bool"
+errors — confirmed identical pre-fix (API drift between `fuzz_test.cpp` and
+the now-`optional<bool>`-returning `regex_intersects_interval`, unrelated to
+inlining, out of scope). `make all` rebuilds all 8 targets clean with no new
+errors; running each target shows the same pass/fail pattern as before
+(string.test.out's documented `exit(1)` stub included) — no fallout.
+
 ### F10. Per-evaluation regex compilation, NFA leak, SEARCH never prunes
 `qtl/tree.h:463/474/480` call `qtl::regex_to_nfa(pat_)` on every row/vertex
 evaluation; `struct nfa` (re_interval.h:531) owns raw `re_node*` with no
