@@ -12,7 +12,10 @@
 #include <cstddef>
 
 // C++20 recursive_generator — direct port of cppcoro's m_root/m_parentOrLeaf design.
-// Correctly handles: co_yield value; co_yield nested_generator;
+// Correctly handles: co_yield value; co_yield nested_generator; and exception
+// propagation: a throw inside any frame of the chain is stored in that frame's
+// promise and rethrown into its consumer (parent frame via the nested-yield
+// awaitable, or the range-for caller via begin()/operator++).
 
 template<typename T>
 struct recursive_generator {
@@ -20,7 +23,8 @@ struct recursive_generator {
     using handle_type = std::coroutine_handle<promise_type>;
 
     struct promise_type {
-        T*            m_value      = nullptr;
+        T*                 m_value     = nullptr;
+        std::exception_ptr m_exception = nullptr;
         promise_type* m_root;        // always points to the root promise
         promise_type* m_parentOrLeaf;// root: current leaf; non-root: parent
 
@@ -34,7 +38,11 @@ struct recursive_generator {
         std::suspend_always initial_suspend() noexcept { return {}; }
         std::suspend_always final_suspend()   noexcept { return {}; }
         void return_void()         noexcept {}
-        void unhandled_exception() noexcept { std::terminate(); }
+        void unhandled_exception() noexcept { m_exception = std::current_exception(); }
+        void throw_if_exception() {
+            if (m_exception)
+                std::rethrow_exception(std::exchange(m_exception, nullptr));
+        }
 
         // yield a plain value
         std::suspend_always yield_value(T& value) noexcept {
@@ -50,9 +58,17 @@ struct recursive_generator {
         auto yield_value(recursive_generator& gen) noexcept {
             struct awaitable {
                 promise_type* m_childPromise;
-                bool await_ready()              noexcept { return m_childPromise == nullptr; }
+                // Already-complete child: don't suspend (nothing will resume
+                // us), but still run await_resume so a child that threw
+                // before its first yield rethrows into the parent frame.
+                bool await_ready() noexcept {
+                    return m_childPromise == nullptr || m_childPromise->is_complete();
+                }
                 void await_suspend(handle_type) noexcept {}
-                void await_resume()             noexcept {}
+                void await_resume() {
+                    if (m_childPromise != nullptr)
+                        m_childPromise->throw_if_exception();
+                }
             };
 
             if (gen.m_promise != nullptr) {
@@ -64,8 +80,10 @@ struct recursive_generator {
                 if (!gen.m_promise->is_complete()) {
                     return awaitable{ gen.m_promise };
                 }
-                // child was empty — restore leaf pointer
+                // child finished synchronously (empty or threw) — restore
+                // leaf pointer; awaitable rethrows any stored exception
                 m_root->m_parentOrLeaf = this;
+                return awaitable{ gen.m_promise };
             }
             return awaitable{ nullptr };
         }
@@ -149,8 +167,10 @@ struct recursive_generator {
             assert(m_promise != nullptr);
             assert(!m_promise->is_complete());
             m_promise->pull();
-            if (m_promise->is_complete())
-                m_promise = nullptr;
+            if (m_promise->is_complete()) {
+                auto* temp = std::exchange(m_promise, nullptr);
+                temp->throw_if_exception();
+            }
             return *this;
         }
         void operator++(int) { (void)operator++(); }
@@ -161,6 +181,7 @@ struct recursive_generator {
             m_promise->pull();
             if (!m_promise->is_complete())
                 return iterator{ m_promise };
+            m_promise->throw_if_exception();
         }
         return iterator{ nullptr };
     }

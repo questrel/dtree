@@ -29,6 +29,17 @@ rethrow at :136 plus `throw_if_exception` in `await_resume`/`operator++`/`begin`
 receive it (both direct and via a nested `co_yield child`). Do this together
 with F7 (the includes it needs, `<exception>`, arrive here anyway).
 
+**Status**: DONE (Fable, 2026-07-03) — m_exception stored in promise;
+throw_if_exception() rethrows at begin(), iterator::operator++, and the
+nested-yield awaitable's await_resume. Also fixed a hole present in the
+archived cppcoro reference: a child completing synchronously with an
+exception (throw before first yield) fell through to awaitable{nullptr} and
+lost the exception — await_ready is now completion-aware and the sync path
+returns awaitable{child} so await_resume rethrows into the parent. §40
+regression test in store.h covers 4 scenarios (root mid-stream, nested child,
+sync-throwing child, throw-before-first-yield); full suite green; ASAN clean
+(only the pre-existing 284-byte residual).
+
 ### F2. MATCH interval pruning drops inclusive upper bounds → silently missing rows
 `qtl/tree.h:472-473` extract `lo_`/`hi_` via `l()/u().value()` only, discarding the
 ±ε `ma()` boundary encoding; `nfa_intersects_interval` (re_and/re_interval.h:1547)

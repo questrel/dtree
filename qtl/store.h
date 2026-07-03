@@ -2907,6 +2907,59 @@ using namespace lex::literals;
       assert(f2_failures == 0);
     }
 
+    // §40 F1 regression: exceptions thrown inside a recursive_generator body
+    // must propagate to the consumer (previously unhandled_exception called
+    // std::terminate). Covers: root throw mid-stream, nested-child throw,
+    // child throwing before its first yield (sync completion), and a root
+    // throwing before any yield (rethrow from begin()).
+    {
+      struct f1_err {};
+      { // direct: root yields once then throws; rethrown from operator++
+        auto direct = []() -> recursive_generator<int> {
+          co_yield 1;
+          throw f1_err{};
+        };
+        bool caught = false; int got = 0;
+        try { for( auto v : direct() ){ got = v; } }
+        catch( const f1_err& ){ caught = true; }
+        assert(caught && got == 1);
+      }
+      { // nested: child throws after yielding through the parent chain
+        auto child  = []() -> recursive_generator<int> { co_yield 2; throw f1_err{}; };
+        auto parent = [&]() -> recursive_generator<int> {
+          co_yield 10;
+          auto g = child();
+          co_yield g;
+          co_yield 99; // must never be reached
+        };
+        bool caught = false; int sum = 0;
+        try { for( auto v : parent() ){ sum += v; } }
+        catch( const f1_err& ){ caught = true; }
+        assert(caught && sum == 12);
+      }
+      { // child throws before its first yield: rethrows at the co_yield in parent
+        auto child0  = []() -> recursive_generator<int> { throw f1_err{}; co_return; };
+        auto parent0 = [&]() -> recursive_generator<int> {
+          co_yield 1;
+          auto g = child0();
+          co_yield g;
+          co_yield 99;
+        };
+        bool caught = false; int sum = 0;
+        try { for( auto v : parent0() ){ sum += v; } }
+        catch( const f1_err& ){ caught = true; }
+        assert(caught && sum == 1);
+      }
+      { // root throws before any yield: rethrown from begin()
+        auto immediate = []() -> recursive_generator<int> { throw f1_err{}; co_return; };
+        bool caught = false;
+        try { for( auto v : immediate() ){ (void)v; } }
+        catch( const f1_err& ){ caught = true; }
+        assert(caught);
+      }
+      std::cerr << "§40 F1 exception propagation test PASSED\n";
+    }
+
     exit(0);
   }
 #endif
