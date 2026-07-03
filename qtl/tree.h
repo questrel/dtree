@@ -1038,7 +1038,7 @@ template<typename V=qtl::interval,typename V1=std::vector<V>>
    }
 }
 #if __INCLUDE_LEVEL__ + !defined __INCLUDE_LEVEL__ < 1+defined TEST_H
-using qtl::expr=optree<qtl::interval,intvec<lex::string>>;
+//using qtl::expr=optree<qtl::interval,intvec<lex::string>>;
 qtl::expr e5(qtl::operation(qtl::op::lit,qtl::interval(5)));
 qtl::expr e2(qtl::operation(qtl::op::lit,qtl::interval(2)));
 qtl::expr e2p5(qtl::op::plus,{e5,e2});

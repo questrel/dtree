@@ -119,6 +119,17 @@ string-interval expr is wanted for tests, name it differently inside namespace
 qtl: `using expr_str = optree<interval, intvec<lex::string>>;`.
 **Verify**: `make tree.test.out` (or the -DTEST_H syntax-only equivalent) compiles.
 
+**Status**: DONE b07e8b4 — commented out the ill-formed alias (matches
+upstream's commented state) instead of deleting outright, so the intent is
+preserved for anyone reviving it under a different name. `-fsyntax-only
+-DTEST_H='"qtl/tree.h"'` no longer reports the alias-declaration/undeclared-
+`intvec` errors (2 errors removed vs. pre-fix baseline); tree.h's test block
+still has ~8 pre-existing, unrelated errors deeper in (lex::tuple ambiguous
+overload at container.h:520, several Unicode `#define` identifier errors near
+tree.h:1095-1118) — confirmed present before this change too (same count minus
+the 2 alias errors), so out of scope for F6. `make store.test.out` with
+`-DF2_PENDING` rebuilds clean and runs to the expected §39 KNOWN FAILURE line.
+
 ---
 
 ## P1 — robustness / build / test infrastructure
