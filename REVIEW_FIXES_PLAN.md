@@ -89,6 +89,18 @@ functab (tree.h:415) lacks it, but `qtl/sql.h:266` still builds
 (print args to stdout, return as before).
 **Verify**: sql test script containing `PRINT expr;` produces output again.
 
+**Status**: DONE da806cd — restored the `PRINT` functab
+entry verbatim from `upstream/coro:qtl/tree.h`. Verified end-to-end with a
+sql.test.out run over `CREATE TABLE bar (col1 double, col2 double, col3
+double, col4 varchare); INSERT INTO bar VALUES 1,2,3,'foo'; SELECT * FROM
+bar;` — CREATE TABLE populates `symtab["bar"]["*"]` with the `op::function
+"PRINT"` expr (qtl/sql.h:266), and `SELECT *` now prints
+`{ "1"_s, "2"_s, "3"_s, "foo"_s}` instead of hitting Xfunc's `unknown function
+PRINT()` branch (confirmed the pre-fix tree via `git stash` produces exactly
+that error text for the same script). Xfunc's caching lines were left
+untouched (F3 territory). `sql.test.out` and `store.test.out` (`-DF2_PENDING`)
+both rebuild clean with no fallout.
+
 ### F5. SEARCH/MATCH parse rejects operands starting alphanumeric
 `qtl/expr.h:596-599` — the keyword boundary `>> !alnum >> !lit('_')` runs under
 the phrase skipper, so `a SEARCH b` / `col1 MATCH 123` skip the space and the

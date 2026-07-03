@@ -437,7 +437,19 @@ inline static const std::map<std::string,std::function<operand_t(const std::vect
 	    }
 	  }
           return operand_t(std::string(s.str()));
-       }}
+       }},
+       {"PRINT",[](const std::vector<operand_t> &v){
+	   int i=0;
+	   auto sep="";
+	   qtl::cout << "{ ";
+	   for( auto x:v ){
+	     qtl::cout << sep;
+	     qtl::cout << x;
+	     sep = ", ";
+	   }
+	   qtl::cout << "}\n";
+	   return kleen::T;
+	}},
 };
 
 #define Xfunc(n,o) T(n,o,					      \
