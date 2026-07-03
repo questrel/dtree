@@ -2816,8 +2816,8 @@ using namespace lex::literals;
     // string gets pruned and its rows silently vanish from results.
     // Oracle: nfa_match over every inserted key (same predicate Xmatch applies
     // to point values), so store results must equal the linear scan exactly.
-    // Until the F2 fix lands this reports KNOWN FAILURE without aborting;
-    // the F2 fix must make the assert unconditional (remove F2_PENDING).
+    // (Fixed by F2: Xmatch now passes ±ε openness flags to
+    // nfa_intersects_interval; the assert below is unconditional.)
     {
       int f2_failures = 0;
 
@@ -2904,11 +2904,7 @@ using namespace lex::literals;
       }else{
         std::cerr << "§39 F2 regression test PASSED\n";
       }
-#ifndef F2_PENDING
       assert(f2_failures == 0);
-#else
-      if( f2_failures ){ std::cerr << "§39 KNOWN FAILURE (F2 fix pending)\n"; }
-#endif
     }
 
     exit(0);

@@ -4,9 +4,6 @@
 CXX := $(shell which clang++ 2>/dev/null || which g++ 2>/dev/null || echo clang++)
 CXXSTD ?= -std=c++20
 CXXFLAGS := $(CXXSTD) -fno-omit-frame-pointer
-# TODO(F2): remove -DF2_PENDING once F2 (MATCH boundary semantics, see
-# REVIEW_FIXES_PLAN.md) lands and store.h's §39a assert is unconditional.
-CXXFLAGS += -DF2_PENDING
 
 # Boost include (if needed)
 ifneq ($(wildcard /opt/homebrew/include/boost/version.hpp),)

@@ -1105,12 +1105,16 @@ inline nfa regex_to_nfa(const std::string& re, std::regex_constants::syntax_opti
  * @brief Check if a prefix string could still fall within an interval
  * @param prefix Current string prefix
  * @param lo Lower bound of interval (inclusive)
- * @param hi Upper bound of interval (exclusive)
- * @return true if prefix could still lead to a string in [lo, hi)
+ * @param hi Upper bound of interval (exclusive by default; inclusive if hi_closed)
+ * @param hi_closed When true the interval is [lo, hi] — a prefix equal to hi is
+ *        still viable (it can yield the string hi itself)
+ * @return true if prefix could still lead to a string in the interval
+ * Note: the lower bound's open/closed status never affects prefix viability
+ * (a prefix equal to lo can always extend to strings above lo), so no lo flag.
  */
-inline bool prefix_in_range(const std::string& prefix, const std::string& lo, const std::string& hi) {
+inline bool prefix_in_range(const std::string& prefix, const std::string& lo, const std::string& hi, bool hi_closed = false) {
   if (lo.empty() && hi.empty()) return true;
-  if (!hi.empty() && prefix >= hi) return false;
+  if (!hi.empty() && (hi_closed ? prefix > hi : prefix >= hi)) return false;
   if (prefix.size() < lo.size()) {
     return lo.compare(0, prefix.size(), prefix) <= 0;
   }
@@ -1593,14 +1597,27 @@ inline std::optional<bool> regex_intersects_interval(const std::string& re, cons
  * Useful when you already have an NFA and want to test multiple intervals.
  * 
  * @param nfa_regex The NFA to test
- * @param lo Lower bound of interval (inclusive)
- * @param hi Upper bound of interval (exclusive)
+ * @param lo Lower bound of interval (inclusive by default; exclusive if !lo_closed)
+ * @param hi Upper bound of interval (exclusive by default; inclusive if hi_closed)
+ * @param lo_closed / hi_closed Boundary openness — callers with ±ε-encoded
+ *        interval bounds (qtl::interval) must pass these; defaults preserve
+ *        the historical [lo, hi) contract
  * @return true if there exists a string in the intersection
  */
-inline bool nfa_intersects_interval(const nfa& nfa_regex, const std::string& lo, const std::string& hi) {
+inline bool nfa_intersects_interval(const nfa& nfa_regex, const std::string& lo, const std::string& hi,
+                                    bool lo_closed = true, bool hi_closed = false) {
   // empty hi means +infinity; only skip if interval is genuinely empty
-  if (!hi.empty() && lo >= hi) return false;
-  
+  // ([lo,hi] with lo==hi is the point lo, non-empty; any open end makes lo==hi empty)
+  if (!hi.empty() && (lo > hi || (lo == hi && !(lo_closed && hi_closed)))) return false;
+
+  // Single membership test for full candidate strings; prefix viability
+  // (prefix_in_range) is separate and only depends on hi_closed.
+  auto in_range_ = [&](const std::string& s) {
+    bool lo_ok = lo.empty() || (lo_closed ? s >= lo : s > lo);
+    bool hi_ok = hi.empty() || (hi_closed ? s <= hi : s < hi);
+    return lo_ok && hi_ok;
+  };
+
   try {
     int max_len = std::max(lo.size(), hi.size()) + 10;
     max_len = std::min(max_len, 50);
@@ -1703,9 +1720,8 @@ inline bool nfa_intersects_interval(const nfa& nfa_regex, const std::string& lo,
         }
         
         if (accepting) {
-          bool in_range = (!hi.empty() && current_str < hi && (lo.empty() || current_str >= lo)) ||
-                          (hi.empty() && (lo.empty() || current_str >= lo));
-          
+          bool in_range = in_range_(current_str);
+
           if (in_range) {
             bool can_accept = true;
             if (has_start_anchor && !current_str.empty()) can_accept = false;
@@ -1755,8 +1771,8 @@ inline bool nfa_intersects_interval(const nfa& nfa_regex, const std::string& lo,
         for (char c : chars_used) {
           std::string next_str = current_str + c;
           
-          if (!prefix_in_range(next_str, lo, hi)) continue;
-          
+          if (!prefix_in_range(next_str, lo, hi, hi_closed)) continue;
+
           // For negative lookbehind: when we read a character, check that lookbehind doesn't match
           // This handles the case where NEG_LOOKBEHIND's LBCheck is in epsilon closure from start
           // by checking it at the FIRST character transition instead
@@ -1852,8 +1868,7 @@ inline bool nfa_intersects_interval(const nfa& nfa_regex, const std::string& lo,
       
       if (accepting) {
         if (!nfa_regex.has_partial) {
-          if ((!hi.empty() && current_str < hi && (lo.empty() || current_str >= lo)) ||
-              (hi.empty() && (lo.empty() || current_str >= lo))) {
+          if (in_range_(current_str)) {
             bool can_accept = true;
             if (has_start_anchor && !current_str.empty()) can_accept = false;
             // Check lookbehind
@@ -1890,8 +1905,7 @@ inline bool nfa_intersects_interval(const nfa& nfa_regex, const std::string& lo,
               can_accept = can_accept && eval_lookbehind(lookbehind_nfa, lb_prefix, true);
             }
           // Only accept if also in the interval range
-          bool in_range = (!hi.empty() && current_str < hi && (lo.empty() || current_str >= lo)) ||
-                          (hi.empty() && (lo.empty() || current_str >= lo));
+          bool in_range = in_range_(current_str);
           if (can_accept && in_range && (!has_start_anchor || current_str.empty())) {
             return true;
           }
@@ -1915,8 +1929,8 @@ inline bool nfa_intersects_interval(const nfa& nfa_regex, const std::string& lo,
       for (char c : chars_used) {
         std::string next_str = current_str + c;
         
-        if (!prefix_in_range(next_str, lo, hi)) continue;
-        
+        if (!prefix_in_range(next_str, lo, hi, hi_closed)) continue;
+
         // Check negative lookbehind at transition for single-char matches
         // For (?<!a)b with current_str="b", we're matching 'b' at position 0
         // Need to check that prefix (nothing) doesn't match 'a'

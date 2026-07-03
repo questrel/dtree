@@ -510,7 +510,10 @@ inline static const std::map<std::string,std::function<operand_t(const std::vect
     try { \
       std::string lo_ = v[0].l().is_inf() ? "" : (std::string)v[0].l().value(); \
       std::string hi_ = v[0].u().is_inf() ? "" : (std::string)v[0].u().value(); \
-      return V(qtl::nfa_intersects_interval(*cn_, lo_, hi_) \
+      /* ±ε boundary encoding: closed [a = a-ε (ma<0); closed b] = b+ε (ma>0) */ \
+      bool locl_ = v[0].l().is_inf() || (int)v[0].l().ma() < 0; \
+      bool hicl_ = !v[0].u().is_inf() && (int)v[0].u().ma() > 0; \
+      return V(qtl::nfa_intersects_interval(*cn_, lo_, hi_, locl_, hicl_) \
                ? kleen::U : kleen::F); \
     } catch(...) { return V(nullptr); } \
   } \

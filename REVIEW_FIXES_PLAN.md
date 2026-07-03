@@ -66,6 +66,19 @@ claim in DESIGN_NOTES §38 describes code that exists but is inert.
   way NUMERIC_TO_STRING does at tree.h:431-435 (`(lim)x.u().ma()==infi ? "<" : "<="`).
 **Verify**: build store test *without* `-DF2_PENDING`; §39a and §39b must pass.
 
+**Status**: DONE (Fable, 2026-07-03) — `nfa_intersects_interval` and
+`prefix_in_range` take `lo_closed`/`hi_closed` flags (defaults preserve the
+historical [lo,hi) contract; empirically verified: re_interval_test output
+byte-identical before/after). Xmatch derives the flags from the ±ε encoding
+(lower closed ⇔ `ma()<0`, upper closed ⇔ `ma()>0`, confirmed by probe).
+F2_PENDING gate deleted from store.h §39 and makefile. §39a all four boundary
+cases correct (inclusive-hi now U, exclusive-hi still F); full suite +
+`make tests` fuzz replay green. Note: prefix viability needs no lo flag —
+lower-bound openness only matters at final acceptance.
+Follow-up observed (not F2): re_and/re_interval_test.cpp's own final tally
+prints "All tests: FAIL" pre-existing on the baseline — its check list needs
+auditing (some known-partial lookaround expectations).
+
 ### F3. Function results frozen across rows (Xfunc cache + weakened eval guard)
 `qtl/tree.h:264` guard narrowed from upstream's `if( !cachevalue || !v.empty() )`
 to `if( !cachevalue )`, while `Xfunc` (tree.h:446) now writes
