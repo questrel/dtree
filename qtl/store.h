@@ -2960,6 +2960,51 @@ using namespace lex::literals;
       std::cerr << "§40 F1 exception propagation test PASSED\n";
     }
 
+    // §41 F13: chained C++ comparisons on expr rewrite into conjunctions:
+    // `lo < col < hi` builds lo<col && col<hi (with plain values on either
+    // side), not less(less(lo,col),hi). Pinned by decision 2026-07-03.
+    // Also covers the Xlogical fix: logical_and/or evaluate in the kleen
+    // domain (T&&T was previously U, so conjunctions matched nothing).
+    // Queries go through cpl.s (store) with an admits()-oracle: the backing
+    // store is shared across qtl::test instances, so the model/store
+    // comparison wrapper would report the other blocks' rows as divergence.
+    {
+      qtl::test cpl;
+      for( std::string k : {"a","b","c","d","e"} ){
+        cpl[qtl::row()] = qtl::row{lex::string(k)};
+      }
+      auto adm = [](const qtl::expr &e, const qtl::row &r){
+        std::vector<qtl::interval> ivv;
+        for( const auto &c : r ){ ivv.push_back(qtl::interval(c)); }
+        return qtl::optexpr<qtl::interval,qtl::intvec<lex::scalar>>(e)
+                 .admits(qtl::intvec<lex::scalar>(ivv));
+      };
+      auto col = qtl::expr(qtl::op::column, std::string("0"));
+      auto band = "a"_s < col < "e"_s;   // value operands on both sides
+      std::cerr << "§41 chained cmp: " << band.stringify() << "\n";
+      assert(band.stringify().find("&&") != std::string::npos);
+      // eval-level truth (kleen-domain conjunction)
+      assert(adm(band, qtl::row{"b"_s}) == qtl::kleen::T);
+      assert(adm(band, qtl::row{"a"_s}) == qtl::kleen::F);
+      assert(adm(band, qtl::row{"e"_s}) == qtl::kleen::F);
+      // store-level: exact agreement with the per-row oracle over ALL rows
+      std::set<qtl::row> want, got;
+      for( auto r : cpl.s[std::vector<lex::scalar>{}] ){
+        if( adm(band, r) == qtl::kleen::T ){ want.insert(r); }
+      }
+      for( auto r : cpl.s[band] ){ got.insert(r); }
+      if( got != want ){
+        for( const auto &r : want ){ if( !got.count(r) ){ std::cerr << "§41 store missing: " << r << "\n"; } }
+        for( const auto &r : got ){ if( !want.count(r) ){ std::cerr << "§41 store extra: " << r << "\n"; } }
+      }
+      assert(got == want);
+      for( std::string k : {"b","c","d"} ){
+        assert(got.count(qtl::row{lex::string(k)}));
+      }
+      assert(!got.count(qtl::row{"a"_s}) && !got.count(qtl::row{"e"_s}));
+      std::cerr << "§41 F13 chained comparison test PASSED (" << got.size() << " rows)\n";
+    }
+
     exit(0);
   }
 #endif

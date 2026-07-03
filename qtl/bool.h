@@ -46,6 +46,14 @@ namespace qtl{
       NOTRACE( std::cout << __PRETTY_FUNCTION__ << std::endl; )
 	return o[i(l)][i(r)];
     }
+    // Value-domain spellings for generic code (tree.h Xlogical): same
+    // 3-valued tables as & and |; no short-circuit — kleen is a value type.
+    const kleen operator &&(const kleen &l, const kleen &r){
+	return l & r;
+    }
+    const kleen operator ||(const kleen &l, const kleen &r){
+	return l | r;
+    }
     const kleen& operator !(const kleen &t){
       NOTRACE( std::cout << __PRETTY_FUNCTION__ << std::endl; )
 	return n[i(t)];

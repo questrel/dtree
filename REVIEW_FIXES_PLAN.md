@@ -620,6 +620,26 @@ ratify the removal and document it in DESIGN_NOTES.md (the `lo <= x::x < hi`
 interval notation is the sanctioned form). Either way, add a static_assert or
 test pinning the chosen behavior.
 
+**Status**: DONE (decision: RESTORE; Fable, 2026-07-03) — chain-rewriting
+comparison overloads restored (cleaned of upstream's dead et()/NOTRACE
+scaffolding), plus constrained template<class L>/template<class R> value-
+operand overloads via lit_expr() (op::lit + cachevalue, the parser's shape);
+the constraint (is_expr_value_operand: not expr-convertible, not bool) is
+required — an unconstrained L captured bind()'s `b=(b||y)`.
+**Major collateral discovery**: the §41 test exposed that conjunction
+predicates NEVER matched — Xleft_ combined logical_and/or with
+std::logical_and<V> (returns bool via operator bool, where U is true), and
+interval's own &&/|| are SET ops (intersection/union) — so T&&T evaluated U
+and `WHERE a && b` returned zero rows in SQL too (verified end-to-end,
+pre-existing on the branch). Fixed with a dedicated OP_TABLE evaluator kind
+`logical` (Xlogical): operands convert to kleen, combine with kleen's new
+&&/|| (bool.h, delegating to the 3-valued &/| tables), wrap back to interval.
+SQL `WHERE 'a' < col1 && col1 < 'e'` now returns the right rows. §41 pins
+both: chain stringify contains &&, kleen truth of the band, and exact
+store-vs-oracle agreement over all rows (127/127). Note for future test
+blocks: query cpl.s directly — the qtl::test wrapper reports shared-backing-
+store rows from other blocks as model/store divergence.
+
 ---
 
 ## P3 — cleanup (all confirmed, low risk)

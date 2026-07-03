@@ -538,6 +538,26 @@ inline static const std::map<std::string,std::function<operand_t(const std::vect
   } \
   return ret; \
 )
+// Xlogical: logical_and / logical_or evaluated in the kleen domain.
+// The interval operator&&/|| are SET ops (intersection/union), and
+// std::logical_and<V> returns bool via operator bool (U counts as true) —
+// both collapse three-valued truth, so conjunction predicates always
+// evaluated U and matched nothing.  kleen's &&/|| (bool.h) preserve it.
+#define Xlogical(n,o) T(n,o, \
+  if( v.size()==0 ){ \
+    return operand_t(n ## _identity);		\
+  } \
+  qtl::kleen k_=(qtl::kleen)(operand_t)v[0]; \
+  bool first_=true; \
+  for( auto x:v ){ \
+    if( first_ ){ \
+      first_=false; \
+    }else{ \
+      k_ = k_ o (qtl::kleen)(operand_t)x; \
+    } \
+  } \
+  return V(k_); \
+)
 
 #define Xinterval(n,o) T(n,o, return interval(((operand_t)(v[0])).l(), ((operand_t)(v[1])).l() ); )
 
@@ -697,6 +717,10 @@ static inline ps stri_left_(const operation &o,const std::string& s,const Vp&v){
     s0=s;
   }
   return ps(ret,o.precedence());
+}
+template<typename Vp=std::vector<ps>>
+static inline ps stri_logical(const operation &o,const std::string& s,const Vp&v){
+  return stri_left_(o,s,v);
 }
 template<typename Vp=std::vector<ps>>
 static inline ps stri_right2(const operation &o,const std::string&s,const Vp &v){
@@ -1043,6 +1067,16 @@ template<typename V=qtl::interval,typename V1=std::vector<V>>
    }  
  }; // end class optexpr
 #if 1
+// lit_expr: wrap a plain value as a literal expr leaf (op::lit + cachevalue),
+// the same shape the parser produces for constants.
+template<class L>
+qtl::expr lit_expr(const L &l){ return qtl::expr(qtl::operation(qtl::op::lit, qtl::interval(l))); }
+// Constraint for the value-operand comparison overloads below: plain values
+// only — never expr/ob_expr (the exact overload handles those) and never
+// bool (bind() and kleen logic mix bools with exprs; e.g. `b = (b||y)`).
+template<class L>
+inline constexpr bool is_expr_value_operand =
+    !std::is_convertible_v<const L&, qtl::expr> && !std::is_same_v<std::decay_t<L>, bool>;
 #define X(o,p) \
  qtl::expr operator o(const qtl::expr &l,const qtl::expr &r){	\
    return qtl::expr(qtl::op::p,{l,r}); \
@@ -1052,14 +1086,43 @@ template<typename V=qtl::interval,typename V1=std::vector<V>>
    X(/,divides)
    X(+,plus)
    X(-,minus)
+   X(&&,logical_and)
+   X(||,logical_or)
+#undef X
+// Chained comparisons (F13, restored from upstream): applying a comparison to
+// an expr that is itself a comparison — or a conjunction ending in one —
+// rewrites into a conjunction sharing the middle operand, so in C++ source
+// `lo < col < hi` builds lo<col && col<hi rather than less(less(lo,col),hi).
+// (The SQL parser's `lo <= x::x < hi` interval syntax is separate: op::interval.)
+#define X(O,p) \
+qtl::expr operator O(const qtl::expr &l,const qtl::expr &r){ \
+ switch( l.o ){ \
+ case qtl::op::logical_and: \
+   switch( l.branches[1].o ){ \
+   case qtl::op::less: case qtl::op::less_equal: case qtl::op::not_equal_to: \
+   case qtl::op::equal_to: case qtl::op::greater_equal: case qtl::op::greater: \
+     return qtl::expr(qtl::op::logical_and, {l, operator O ( l.branches[1],r ) }); \
+   default: \
+     return qtl::expr(qtl::op::p,{l,r}); \
+   } \
+ case qtl::op::less: case qtl::op::less_equal: case qtl::op::not_equal_to: \
+ case qtl::op::equal_to: case qtl::op::greater_equal: case qtl::op::greater: \
+   return qtl::expr(qtl::op::logical_and,{l,qtl::expr(qtl::op::p,{l.branches[1],r})}); \
+ default: \
+   return qtl::expr(qtl::op::p,{l,r}); \
+ } \
+} \
+template<class L, typename = std::enable_if_t<is_expr_value_operand<L>>> \
+qtl::expr operator O(const L &l,const qtl::expr &r){ return operator O(lit_expr(l),r); } \
+template<class R, typename = std::enable_if_t<is_expr_value_operand<R>>> \
+qtl::expr operator O(const qtl::expr &l,const R &r){ return operator O(l,lit_expr(r)); } \
+// end define
    X(<,less)
    X(<=,less_equal)
    X(!=,not_equal_to)
    X(==,equal_to)
    X(>=,greater_equal)
    X(>,greater)
-   X(&&,logical_and)
-   X(||,logical_or)
 #undef X
 #endif
    //   double operator~(const operation<double>&x){
