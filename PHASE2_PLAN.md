@@ -1,0 +1,205 @@
+# Phase 2 plan — remaining design-level items (2026-07-03)
+
+Continuation of REVIEW_FIXES_PLAN.md (all F1–F13 point fixes DONE at 0e8a81a).
+Scope: ARCH_RECOMMENDATIONS §6/§7/§9/§10/§11, P3 items 4–5, and the
+re_interval_test tally audit. Executed by Sonnet in supervised batches; each
+item has a spec, steps, and a verify gate. Batches run in order A → B → C → D;
+C and D contain **STOP gates** where implementation pauses for supervisor
+review before proceeding.
+
+General rules (same as SONNET_FIX_INSTRUCTIONS.md, which see for build
+mechanics): never `-I.`; one item = one commit (`Phase2 <item>: <line>`);
+stage only touched files; verify before moving on; on failure revert, mark
+**Status: BLOCKED**, continue. The store test §37–§41 suite plus `make tests`
+must stay green after every commit. New store test blocks query `cpl.s`
+directly (the qtl::test wrapper flags shared-backing-store rows from other
+blocks as divergence).
+
+---
+
+## Batch A — independent, low risk
+
+### A1. WARN runtime sink (ARCH §9)
+Replace `#define WARN(x) x` (out.h) with an always-compiled call through a
+runtime sink, keeping the WARN(x) call-site syntax:
+```c++
+namespace qtl{
+  // WARN sink: invariant-violation diagnostics. Always compiled; runtime
+  // routing. Tests can swap the stream to count warnings (see §42 test).
+  inline std::ostream* warn_stream = &std::cerr;
+  inline unsigned long warn_count = 0;
+}
+#define WARN(x) do{ ++qtl::warn_count; if(qtl::warn_stream){ std::ostream &std_cerr_alias=*qtl::warn_stream; x } }while(0)
+```
+Wrinkle: WARN bodies are written as `WARN( std::cerr << ... ; )` — they name
+`std::cerr` directly, so a stream-swapping sink can't redirect them without
+touching call sites. Handle it mechanically: audit all WARN call sites (grep
+`WARN(` across qtl/) — there are ~a dozen — and rewrite their bodies from
+`std::cerr` to `qtl::warn()` where `qtl::warn()` returns `*warn_stream`
+(add `inline std::ostream& warn(){ return *warn_stream; }`; if warn_stream is
+null, return a static null stream — a `std::ostream` constructed with a null
+streambuf). Then `#define WARN(x) do{ ++qtl::warn_count; x }while(0)`.
+TRACE/NOTRACE/NOWARN stay as F8 restored them.
+- Definition order: the sink must be defined before any WARN use; out.h is
+  included first everywhere, put the sink right where the macros are defined.
+- Keep `#ifndef WARN` around the macro (preserve -DWARN override ability).
+**Verify**: (1) full suite builds+runs; (2) add store.h §42: set
+`qtl::warn_stream=nullptr`, capture `warn_count` before/after a §37-style
+query, assert the suite path itself produces 0 warnings, restore the stream;
+(3) manually force a divergence? NO — do not modify store internals; instead
+unit-test the macro: `WARN( qtl::warn() << "x"; )` increments warn_count and
+writes to a swapped ostringstream.
+
+### A2. `make check` + manifest (ARCH §11)
+- `tests-manifest` file at repo root listing the 8 test names (one per line).
+- `check:` target: reads the manifest, requires `$(name).test.out` built, runs
+  each (`< /dev/null`), expects the documented exit codes (string=1, rest=0),
+  then runs the corpus replay (`tests` target). A manifest name with no
+  corresponding rule/binary must FAIL the build.
+- Wire the expected-exit-code table into the recipe (a small shell case or a
+  second column in the manifest: `string 1`).
+**Verify**: `make check` passes; delete a line's binary → check rebuilds it;
+add a bogus name to the manifest → check fails loudly; restore.
+
+### A3. re_interval_test tally audit
+`re_and/re_interval_test.cpp` prints "All tests: FAIL" (pre-existing; verified
+present before F2). Diagnose which `check(...)` cases fail and why. Rules:
+- If an expectation is wrong for documented partial lookaround semantics
+  (the file itself prints "(maybe due to partial impl)"), fix the expectation
+  and comment why.
+- If the engine is wrong on a case with an unambiguous answer, do NOT fix the
+  engine in this item — record the case in a `// KNOWN ENGINE GAP:` comment,
+  keep it in the tally as expected-fail (excluded from the pass/fail exit),
+  and list it in your report.
+- End state: the binary's final line is "All tests: PASS" and its exit code
+  reflects it; `make check` (A2) can then include it — add it to the manifest
+  as a 9th entry (build rule: compile re_and/re_interval_test.cpp directly).
+**Verify**: run before/after; report exactly which cases were expectation
+bugs vs engine gaps.
+
+### A4. re_interval.h internal dedup (P3 items 4–5)
+Two merges inside re_and/re_interval.h, no behavior change intended:
+- `regex_intersects_interval(string lo,hi)` (~:1375 impl) re-implements the
+  BFS that `nfa_intersects_interval` (~:1600) has. Make the string version
+  parse to an nfa and delegate. Semantics reconciliation: the string version
+  returns `optional<bool>` (nullopt = uncertain from lookaround), the nfa
+  version returns bool. Change `nfa_intersects_interval` to compute the same
+  uncertainty signal internally? NO — smaller: keep `nfa_intersects_interval`
+  bool (its callers in tree.h treat true→U anyway); have
+  `regex_intersects_interval` compute its nullopt condition exactly as today
+  (pattern has lookaround features → nullopt when the bool path returns
+  false? — replicate the CURRENT observable mapping; derive it from the
+  existing code and the re_interval_test expectations, and PRESERVE
+  re_interval_test output byte-for-byte (after A3's expectation fixes)).
+  If byte-preservation proves impossible without keeping two BFS copies,
+  STOP, mark BLOCKED with findings; do not force it.
+- `eval_lookahead` 3-arg overload (~:1166) is dead (no callers; the live one
+  is the 4-arg at ~:1264). Delete the dead one (git history preserves it).
+**Verify**: A3's test PASSES identically; store.test.out §38/§39 identical;
+`make check` green; two-TU link still clean.
+
+## Batch B — core mechanism
+
+### B1. Split cachevalue into binding/memo (ARCH §7)
+In tree.h `class operation`:
+- Rename the existing slot's two roles apart: `binding` (set at bind() /
+  symbol-resolution time; identifiers, columns after bind, op::lit values)
+  and `memo` (evaluation result cache).
+- Mechanical part: every current write/read of `cachevalue` is classified:
+  op::lit ctor value, identifier resolution, `Xfunc` nullary cache → binding
+  or memo per role. Keep a `cachevalue`-named accessor only if the diff would
+  otherwise explode (goal is clarity; don't churn 100 sites — if >25 sites,
+  keep `cachevalue` as the binding slot's name and add only the new `memo`
+  slot + flag; note the choice).
+- Add `bool constant_subtree` computed once post-bind (§35's "static analysis
+  pass"): true iff the node and all descendants have no op::column, no
+  unresolved identifier, no op::function of non-constant args. ~20 lines of
+  recursion invoked from bind() (and from optree ctors for literal-only trees,
+  or lazily on first eval with a tri-state flag).
+- eval() consults `memo` only when `constant_subtree`; guard expression
+  `!cachevalue || !v.empty()` is replaced by the structural check. Xfunc's
+  nullary-only caching folds into the same rule (a nullary functab call of a
+  pure function is a constant subtree; note PRINT is NOT pure — it must be
+  excluded: add a `pure` flag to functab entries, PRINT=false, ABS/
+  NUMERIC_TO_STRING=true; only pure functions memoize).
+- The F10c NFA cache stays as-is in this item (migrating it onto memo is
+  optional follow-up, note it, don't do it).
+**Verify**: full suite; §38b (F3 regression) still passes; add §43: a
+constant subexpression (`lit+lit`) evaluates once (count via a counting
+functab test function — a pure test-only entry "COUNT_CALLS" registered in
+the test block, or instrument via warn_count from A1); a per-row function
+still evaluates per row.
+
+## Batch C — pruning reachability (F10d + ARCH §6) — STOP gates
+
+### C1. Observability + investigation (report only, minimal code)
+- Add per-query counters (behind the A1 sink or a small struct in store.h):
+  vertices visited, vertices pruned (satisfies==F at interior), leaf rows
+  evaluated, rows yielded. Print under TRACE; expose for tests.
+- Instrument to answer, with numbers, on a 1,110-key store (§39-style):
+  (1) For a comparison predicate (`col < 'e'`), does the traversal EVER get
+  kleen::F from an interior satisfies() (i.e. does comparison pruning exist
+  at all), and via which code path (path.h prefix? optexpr::admits with
+  intervals? point evals only)?
+  (2) Same for MATCH (expected: no interval operands — confirm).
+  (3) Where do the interval operands in `optexpr::admits(V1)` come from when
+  called from path::satisfies — what fills V1, and why are match operands
+  points? Identify the exact construction site of the per-column intvec.
+- **STOP: commit counters only; write findings into PHASE2_PLAN.md under this
+  section; report back and WAIT for supervisor review before C2.**
+
+### C2. Wire MATCH (and comparisons if broken) into interval pruning
+Design intent (adjust to C1 findings): requirements/hints construction walks
+OP_TABLE capability declarations instead of a hard-coded comparison list. Add
+the capability column (`prunes`/`transparent`/`opaque`) to OP_TABLE rows:
+comparisons+match=prunes, logical_and/or/not=transparent, search=opaque (until
+C3), everything else=opaque. Traversal asks the predicate for a per-vertex
+kleen via the existing admits path; nodes marked opaque contribute U at
+interior vertices (never prune through them).
+F2's §39a fixed semantics are the safety net: MATCH pruning must not drop
+inclusive bounds. §39b/§41 store-vs-oracle equality must hold on the big
+store. Counters must show pruned>0 for a selective MATCH (e.g. pattern
+`^aaa$`-ish on the 1,110-key store) — assert it in a §44 test.
+**STOP: report counter deltas before/after + suite state; WAIT for review
+before C3.**
+
+### C3. SEARCH pruning via match-equivalence
+`SEARCH pat` ≡ `MATCH .*pat.*` for pruning purposes: compile a second
+"search-as-match" NFA (pattern wrapped with `.*`) cached alongside the F10c
+cache; Xsearch's interval branch calls nfa_intersects_interval on it
+(boundary flags like Xmatch). Point evaluation unchanged (nfa_search).
+Mark search `prunes` in the table. §44-style counter assert for SEARCH.
+**Verify**: §38 SEARCH results unchanged; store-vs-oracle on the big store
+with a SEARCH predicate; counters show pruning.
+
+## Batch D — canonical-path dedup checker (ARCH §10 step 2) — STOP gate
+
+### D1. Checker only (no behavior change)
+Implement `is_canonical_path` alongside dedup_search's digest set: when a row
+is yielded, compute whether it was reached via its canonical path; if the
+digest-set decision (first-time-seen) disagrees with is-canonical, emit
+`WARN( qtl::warn() << "canonical-path divergence: " ... )` (A1 sink) and keep
+the digest-set behavior. Definition of canonical (from DESIGN_NOTES §31 —
+read it first; if §31's definition is not implementable as stated, STOP and
+report): the traversal reaches each row once per distinct facet ordering;
+canonical = the lexicographically-least facet ordering among those that reach
+the row. Expose divergence count.
+**Verify**: full suite + `make tests` + the 1,110-key store: divergence count
+MUST be zero on all of them (if nonzero, that's the finding — report, don't
+"fix" silently). **STOP: report. Switching dedup to canonical-path (dropping
+the set) is a separate decision after fuzz soak — not in this batch.**
+
+---
+
+## Supervision protocol
+- One batch per Sonnet agent, launched only after the previous batch is
+  reviewed (commits diffed, suite re-run independently by supervisor).
+- C1→C2, C2→C3, D1-end are hard stops: agent reports and terminates; findings
+  reviewed before the next step is authorized.
+- Anything BLOCKED gets folded back into this plan with findings inline.
+
+## Status
+- Batch A: pending
+- Batch B: pending
+- Batch C: pending (C1 report gate)
+- Batch D: pending (report gate)
