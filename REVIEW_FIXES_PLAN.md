@@ -446,7 +446,42 @@ implementation holds all distinct rows in memory, defeating streaming.
 **Verify**: store.test.out + model-comparison fuzz still agree (dedup still
 correct); memory stays bounded on a large duplicate-heavy scan.
 
-### F12. Makefile regressions: lost header deps, lost test/fuzz-replay harness
+**Status (short-term only — long-term canonical-path dedup is a separate,
+unassigned item)**: DONE (this commit, parent 521171d) — `dedup_search`
+(store.h) now uses `std::unordered_set<std::string> seen` holding the
+memcmp-ordered encoded bytes of each row instead of `std::set<qtl::row>`
+holding full row copies. Used the existing `row -> lex_t -> lex::string`
+conversion chain (`row::operator lex::string()`, row.h:295-299) rather than
+inventing a new encoding — confirmed this is the codebase's established
+canonical-bytes pattern by finding the identical `(lex::string)(lex_t)*this`
+shape already used for persistence at `vertex::operator lex::string()`
+(lattice.h:399-401) and `lattice::save`/`get` (store.h:1089-1092,
+1124-1141). Chose the full-string `unordered_set<std::string>` form (not
+`unordered_set<uint64_t>` digest) per the plan's "if collisions are
+unacceptable" branch — a hash collision would silently drop a distinct row
+from query results, which is worse than the memory-bloat problem being
+fixed, and the encoded string is already being computed either way (row
+equality still requires comparing the actual bytes somewhere).
+`<unordered_set>` was already included by store.h; no new include needed.
+
+Verified: `store.test.out` run (`-DF2_PENDING`) is byte-for-byte identical
+to the pre-F11 baseline (§37 JOIN, §38 SEARCH/MATCH, §38b, §39a/§39b — all
+of which exercise `qtl::test`'s internal store-vs-model comparison, whose
+`WARN`-gated divergence output — restored by F8 — would fire on any
+store/model mismatch; none did), including the one expected §39a KNOWN
+FAILURE line. Also ran the `%.test.log` fuzz-corpus replay (`fuzz/store.in/`
+seeded from `store.test.out fuzz` plus the checked-in `cut` seed, per F12)
+under a randomized/shuffled input stream distinct from the deterministic
+§37-39 blocks: same result, zero model-divergence warnings, zero assertion
+failures, one expected KNOWN FAILURE line. `make all` + all 8 `.test.out`
+binaries match the CODEBASE_GUIDE-documented pass/fail pattern, no fallout.
+Did not attempt to measure memory bounds directly (no existing large
+duplicate-heavy scan harness to point at) — the fix is structural
+(`unordered_set<std::string>` of ~pattern-length strings vs. `set<qtl::row>`
+holding full `vector<lex::scalar>` copies plus red-black-tree node
+overhead) and self-evidently reduces per-distinct-row memory, so this was
+judged sufficient without a bespoke stress test; flagging here in case a
+follow-up wants a dedicated large-scan memory check.
 - Explicit prerequisites (`store.test.out: qtl/number.h qtl/tree.h ...`,
   `interval.test.out: ...`) were dropped for a generic
   `%.test.out: qtl/%.h qtl/out.h qtl/string.h` → editing tree.h doesn't rebuild

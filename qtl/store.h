@@ -1882,9 +1882,22 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
     co_return;
   }
   static recursive_generator<qtl::row> dedup_search(const lattice &l, const path &p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e){
-    std::set<qtl::row> seen;
+    // F11 short-term: the lattice is a DAG (see CODEBASE_GUIDE.md), so the
+    // same row can be reached via more than one path, making dedup
+    // necessary for correctness -- but a std::set<qtl::row> holds a full
+    // copy of every distinct row for the whole query, defeating streaming.
+    // Store the memcmp-ordered encoded bytes instead (row -> lex_t ->
+    // lex::string -> std::string is the existing canonical
+    // persistence/comparison encoding used throughout the codebase, e.g.
+    // vertex::operator lex::string() at lattice.h:399-401; row::operator
+    // lex::string() at row.h:295-299 is the same chain for row): byte
+    // equality on the canonical encoding is exactly row equality, and an
+    // unordered_set of the encoded strings is cheaper to hash/compare than
+    // qtl::row's element-wise operator< (row.h:272-275, used by std::set).
+    std::unordered_set<std::string> seen;
     for( auto r : search_vertex(l,p,e) ){
-      if( seen.insert(r).second ) co_yield r;
+      std::string encoded = (std::string)(lex::string)r;
+      if( seen.insert(encoded).second ) co_yield r;
     }
   }
   static recursive_generator<qtl::row> search_leaf(const rows &r, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e){
