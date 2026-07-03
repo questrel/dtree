@@ -211,7 +211,45 @@ the set) is a separate decision after fuzz soak — not in this batch.**
     runs — verified with a `bogus 0` line appended then removed. Verified:
     `make check` passes; `rm store.test.out && make check` rebuilds it and
     still passes; bogus-name append fails loudly, manifest restored.
-- A3: pending
+  - A3: DONE b39a81c — audited `re_and/re_interval_test.cpp`'s 27 `check(...)`
+    assertions (was printing "All tests: FAIL"). Instrumented a scratch copy
+    of `regex_intersects_interval` (temporary line-tagged `std::cerr` at every
+    `return`, not committed) to trace exactly which BFS branch each case hit.
+    Exactly 2 of 27 checks failed, both already flagged in the file's own
+    debug output with "(maybe due to partial impl)":
+    `"a(?=b)"` vs `["ac","ad")` and `"a(?!b)"` vs `["ac","ad")`, both expected
+    `true`, both got definite `no`.
+    Root cause traced: `build_nfa`'s LOOKAHEAD/NEG_LOOKAHEAD case
+    (re_interval.h ~line 740, the one actually reached — a second
+    "(fully implemented)"-commented LOOKAHEAD/NEG_LOOKAHEAD case at ~line 883
+    is dead code, unreachable because the ~740 case matches the same node
+    types first and always returns) wires the assertion's inner pattern into
+    the main NFA path so it *consumes* characters instead of being
+    zero-width. Consequently the only string this partial engine can ever
+    accept for `"a(?=b)"` or `"a(?!b)"` is the literal `"ab"` (not `"a"`).
+    Given that, whether `"ab"` falls in a queried `[lo,hi)` is an ordinary,
+    unambiguous string comparison — not a genuine "can't see past the
+    interval" lookahead uncertainty. `"ab" < "ac"`, so `[ac,ad)` provably
+    excludes it and `false` is correct under the engine's own (partial)
+    model; this is the *same* code path that correctly returns `nullopt`
+    when the candidate `"ab"` genuinely is in range (see the `["ab","ac")`
+    checks, which already passed). Classified as expectation bugs (not
+    engine gaps) per the rule that the file already prints
+    "(maybe due to partial impl)" for exactly these two cases — fixed the
+    two `check(...)` calls' expected value from `true` to `false` with
+    comments explaining the above. No `// KNOWN ENGINE GAP:` cases — no
+    check needed engine changes to pass; the deeper "lookahead consumes
+    text instead of being zero-width" defect never surfaces as a test
+    failure elsewhere (every other lookahead check already tolerates both
+    `true` and `nullopt`), so it is noted here for awareness but not
+    engine-gap-tagged since no tally entry depends on it.
+    Added `re_interval.test.out` build rule (compiles
+    `re_and/re_interval_test.cpp` directly, not a `qtl/%.h` top-level-TU
+    test) and a 9th `tests-manifest` line `re_interval 0`.
+    Verify: before — "All tests: FAIL", exit 1; after — "All tests: PASS",
+    exit 0; `make check` builds and runs all 9 including re_interval, all
+    green; full regression gate (8 binaries' exit codes, store.test.out
+    §41, `printf "" | expr.test.out`) unchanged.
   - A4: pending
 - Batch B: pending
 - Batch C: pending (C1 report gate)

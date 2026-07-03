@@ -103,6 +103,11 @@ $(FDIR)/%.in/aa: %.test.out
 %.out: %.cpp
 	$(CXX) $(CXXFLAGS) -MMD -MP -MF $@.d -MT $@ -o $@ -g3 $<
 
+# re_interval (Phase2 A3): standalone self-contained test, not a qtl/%.h
+# top-level-TU test -- compiles re_and/re_interval_test.cpp directly.
+re_interval.test.out: re_and/re_interval_test.cpp re_and/re_interval.h
+	$(CXX) $(CXXFLAGS) -MMD -MP -MF $@.d -MT $@ -o $@ -g3 $<
+
 cleanlog:
 	rm -f *.{test,error}.log
 

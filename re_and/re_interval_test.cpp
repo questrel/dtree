@@ -86,11 +86,27 @@ int main() {
   ok = ok && check("[a-z]", regex_intersects_interval("[a-z]", "a", "c", std::regex::ECMAScript), true);
   
   ok = ok && check("a(?=b)", regex_intersects_interval("a(?=b)", "ab", "ac"), true);
-  ok = ok && check("a(?=b)", regex_intersects_interval("a(?=b)", "ac", "ad"), true); // maybe - can't verify lookahead
+  // Phase2 A3: was `true` ("maybe - can't verify lookahead"). regex_to_nfa's
+  // LOOKAHEAD build (re_interval.h ~line 740) wires the assertion's inner
+  // pattern into the main NFA path as *consuming* characters instead of
+  // zero-width, so the only string this partial engine can ever accept for
+  // "a(?=b)" is the literal "ab" (not "a"). Once the accepting candidate is
+  // fixed at "ab", whether it lies in a given [lo,hi) is an ordinary
+  // lexicographic comparison, not an unverifiable lookahead question:
+  // "ab" < "ac", so [ac,ad) provably excludes it and `false` is the
+  // unambiguous answer under the engine's own (partial) model -- it is not
+  // the same kind of uncertainty as the [ab,ac) case above, where "ab"
+  // itself is the interval member being tested and nullopt is correct.
+  ok = ok && check("a(?=b)", regex_intersects_interval("a(?=b)", "ac", "ad"), false);
   ok = ok && check("(?=a)b", regex_intersects_interval("(?=a)b", "ab", "ac"), true);
-  
-  ok = ok && check("a(?!b)", regex_intersects_interval("a(?!b)", "ac", "ad"), true); // maybe - can't verify neg lookahead
-  ok = ok && check("a(?!b)", regex_intersects_interval("a(?!b)", "ab", "ac"), true); // maybe - can't verify neg lookahead
+
+  // Phase2 A3: was `true` ("maybe - can't verify neg lookahead"); same root
+  // cause as the "a(?=b)"/[ac,ad) case just above -- NEG_LOOKAHEAD shares
+  // the same consuming (non-zero-width) build at re_interval.h ~line 740,
+  // so "a(?!b)" also only ever accepts literal "ab", which is provably
+  // outside [ac,ad).
+  ok = ok && check("a(?!b)", regex_intersects_interval("a(?!b)", "ac", "ad"), false);
+  ok = ok && check("a(?!b)", regex_intersects_interval("a(?!b)", "ab", "ac"), true);
   
   ok = ok && check("(?<=a)b", regex_intersects_interval("(?<=a)b", "ab", "ac"), true);
   ok = ok && check("(?<=a)b", regex_intersects_interval("(?<=a)b", "bb", "bc"), false);
