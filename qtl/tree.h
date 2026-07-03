@@ -207,6 +207,12 @@ class operation{
     std::optional<std::string> identifier;
     using symbol_table=std::map<std::string,operand_t>;
     std::optional<symbol_table> sym;
+    // F10c: named outside Xsearch/Xmatch's macro bodies below because a
+    // bare `std::map<std::string,qtl::nfa>` inside those bodies confuses
+    // the preprocessor -- the comma inside `<...>` looks like a macro
+    // argument separator to T(n,o,f), which those bodies expand into ("too
+    // many arguments provided to function-like macro invocation").
+    using nfa_cache_t=std::map<std::string,qtl::nfa>;
     operator operand_t()const{ 
       if( cachevalue ){ return *cachevalue; }
       WARN( std::cerr << "warning: control may reach end of non-void function\n"; );
@@ -470,30 +476,47 @@ inline static const std::map<std::string,std::function<operand_t(const std::vect
  
 #define Xpreop(n,o)  T(n,o, return o(operand_t)(v[0]); )
 #define Xin2(n,o)  T(n,o, return ((operand_t)(v[0]) o (operand_t)(v[1])); )
+// F10c: Xsearch/Xmatch previously called qtl::regex_to_nfa(pat_) -- a fresh
+// parse + Thompson-construction -- on every single row/vertex evaluation.
+// Each macro keeps a function-local static cache keyed by pattern string,
+// so a given pattern is compiled once and reused for the rest of the query
+// (and across queries, for the process lifetime). Not thread-safe -- this
+// engine is single-threaded (see CODEBASE_GUIDE.md) -- a concurrent caller
+// would race on the map insert; note this if the engine is ever threaded.
 #define Xsearch(n,o) T(n,o, \
   if( v[0].is_null() || v[1].is_null() ) return V(nullptr); \
   if( !v[0].is_point() || !v[1].is_point() ) return V(nullptr); \
   std::string s_   = (std::string)v[0].l().value(); \
   std::string pat_ = (std::string)v[1].l().value(); \
   try { \
-    return V(qtl::nfa_search(qtl::regex_to_nfa(pat_), s_) ? kleen::T : kleen::F); \
+    static nfa_cache_t nfa_cache_; \
+    auto c_ = nfa_cache_.find(pat_); \
+    if( c_ == nfa_cache_.end() ){ c_ = nfa_cache_.emplace(pat_, qtl::regex_to_nfa(pat_)).first; } \
+    return V(qtl::nfa_search(c_->second, s_) ? kleen::T : kleen::F); \
   } catch(...) { return V(nullptr); } \
 )
 #define Xmatch(n,o) T(n,o, \
   if( v[0].is_null() || v[1].is_null() ) return V(nullptr); \
   if( !v[1].is_point() ) return V(nullptr); \
   std::string pat_ = (std::string)v[1].l().value(); \
+  static nfa_cache_t nfa_cache_; \
+  const qtl::nfa *cn_ = nullptr; \
+  try { \
+    auto c_ = nfa_cache_.find(pat_); \
+    if( c_ == nfa_cache_.end() ){ c_ = nfa_cache_.emplace(pat_, qtl::regex_to_nfa(pat_)).first; } \
+    cn_ = &c_->second; \
+  } catch(...) { return V(nullptr); } \
   if( !v[0].is_point() ) { \
     try { \
       std::string lo_ = v[0].l().is_inf() ? "" : (std::string)v[0].l().value(); \
       std::string hi_ = v[0].u().is_inf() ? "" : (std::string)v[0].u().value(); \
-      return V(qtl::nfa_intersects_interval(qtl::regex_to_nfa(pat_), lo_, hi_) \
+      return V(qtl::nfa_intersects_interval(*cn_, lo_, hi_) \
                ? kleen::U : kleen::F); \
     } catch(...) { return V(nullptr); } \
   } \
   std::string s_   = (std::string)v[0].l().value(); \
   try { \
-    return V(qtl::nfa_match(qtl::regex_to_nfa(pat_), s_) ? kleen::T : kleen::F); \
+    return V(qtl::nfa_match(*cn_, s_) ? kleen::T : kleen::F); \
   } catch(...) { return V(nullptr); } \
 )
 #define Xright2(n,o)  Xin2(n,o)

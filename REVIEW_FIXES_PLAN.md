@@ -369,6 +369,66 @@ FAILURE (F2 fix pending)` line. `make all` + individual runs of all 8
 exactly, no fallout. Two-TU link test (from F9) re-run clean: no
 `re_node`/`nfa`/`delete_re_node` duplicate symbols introduced.
 
+**Status (F10c)**: DONE (this commit, parent ce2108e) — two independent
+caching layers, both scoped to F10c only (F10d SEARCH pruning and F13
+chained-comparison rewriting untouched):
+- **Per-pattern compiled-nfa cache** at the Xsearch/Xmatch call sites
+  (tree.h): each macro's generated `eval_search`/`eval_match` function
+  holds a function-local `static nfa_cache_t nfa_cache_` (`nfa_cache_t` =
+  `std::map<std::string,qtl::nfa>`, named as a member typedef of
+  `operation<V,V1>` rather than spelled inline — a bare
+  `std::map<std::string,qtl::nfa>` inside the macro body makes the
+  preprocessor misparse the template's comma as an extra argument to the
+  enclosing `T(n,o,f)` macro: "too many arguments provided to
+  function-like macro invocation"). Comment notes the single-threaded
+  caveat per the plan. `Xmatch` originally called `regex_to_nfa` inside
+  two different `try` blocks (interval case, point case) with independent
+  exception handling; the cache-populate step is now its own `try` (still
+  returning `V(nullptr)` on a throw, matching original behavior) so a bad
+  pattern's exception isn't silently swallowed by unrelated code — this
+  preserves the original per-branch exception-safety exactly rather than
+  hoisting the (possibly-throwing) cache population unprotected above both
+  branches.
+- **Sub-NFAs built once**: `nfa` gained three `std::shared_ptr<nfa>`
+  members (`lookbehind_sub_nfa`, `lookahead_sub_nfa`,
+  `neg_lookahead_sub_nfa` — `shared_ptr<nfa>` rather than a plain `nfa`
+  member because a class cannot contain itself by value, only through a
+  pointer indirection). `regex_to_nfa` now calls `build_sub_nfa` on each
+  present lookaround node exactly once, right after the existing
+  `scan_lookbehind`/`scan_lookahead` passes establish those nodes, and
+  stores the result. `nfa_match`/`nfa_search` (re_interval.h) no longer
+  call `build_sub_nfa` at all — they reference the pre-built members (with
+  a `static const nfa empty_sub_nfa_` fallback for the null case, never
+  actually dereferenced since it's only reached when the corresponding
+  `has_look*` flag is false, but needed for the reference binding to be
+  well-formed either way). Added a `build_sub_nfa` forward declaration
+  (re_interval.h, alongside `regex_to_nfa`'s own forward declaration) since
+  `regex_to_nfa` is defined earlier in the file than `build_sub_nfa`.
+
+Verified: `store.test.out` reaches §38 SEARCH/MATCH and §39a/§39b (F2
+regression, MATCH interval pruning vs. linear-scan oracle over a 155-key
+store × 6 patterns) with identical output to pre-F10c (byte-for-byte
+diffed the full run log) — §39 still shows exactly the one pre-existing
+"hi inclusive, hi matches" KNOWN FAILURE, nothing else changed. Added a
+temporary scratch call-counter to `regex_to_nfa` (reverted before
+committing — not part of this diff) to confirm the cache actually avoids
+recompilation: §38's SEARCH+MATCH block (2 unique patterns, 8 total
+row-level Xsearch/Xmatch evaluations across 4 rows) triggered exactly 2
+`regex_to_nfa` calls, and §39b's block (6 patterns queried via
+`bpl[match_expr]` over a 155-key store, plus 6 always-uncached direct
+`qtl::regex_to_nfa` oracle calls used for cross-checking) triggered
+exactly 12 additional calls — 6 oracle + 6 cache-misses (one per unique
+pattern), not one per row/vertex evaluated. `re_and/re_interval_test.cpp`
+output is still byte-identical to the pre-F10b/F10c baseline. ASAN build
+of `store.test.out` (`make store.asan.test.out`, `-DF2_PENDING`): still 0
+heap-use-after-free/double-free and the same 284-byte/7-allocation
+unrelated-system-noise leak count as F10b alone (no new leaks from the
+`shared_ptr<nfa>` sub-NFA members or the pattern cache — the cache's
+lifetime is intentionally process-lifetime/never-freed, same as any other
+`static` cache, not a leak in the ASAN sense since it's still reachable at
+exit). `make all` + all 8 `.test.out` binaries match the
+CODEBASE_GUIDE-documented pass/fail pattern, no fallout.
+
 ### F11. dedup_search materializes every distinct row (new in this branch)
 `qtl/store.h:1884` — `std::set<qtl::row> seen` local to the per-query coroutine,
 wired into the `lval` iterator at :1658. Upstream iterated `search_vertex`

@@ -558,7 +558,18 @@ struct nfa {
   bool has_lookbehind = false;    // true if regex has positive lookbehind
   bool has_neg_lookbehind = false; // true if regex has negative lookbehind
   int next_lb_id = 1;              // Next lookbehind ID to assign
-  
+
+  // Pre-built lookaround sub-NFAs (F10c): regex_to_nfa builds these once,
+  // from *_node above, so nfa_match/nfa_search can just reference them
+  // instead of calling build_sub_nfa on every match/search call. shared_ptr
+  // (not a plain nfa member) because nfa can't directly contain itself by
+  // value -- an incomplete-type-of-self data member is ill-formed; a
+  // pointer indirection sidesteps that (nfa need not be complete at the
+  // point shared_ptr<nfa> is declared, only when first constructed).
+  std::shared_ptr<nfa> lookbehind_sub_nfa;
+  std::shared_ptr<nfa> lookahead_sub_nfa;
+  std::shared_ptr<nfa> neg_lookahead_sub_nfa;
+
   // Backreference info - for matching backreferences during intersection
   bool has_backref = false;       // true if regex has backreference
   
@@ -983,6 +994,10 @@ inline void delete_re_node(re_node* node) {
  */
 nfa regex_to_nfa(const std::string& re, std::regex_constants::syntax_option_type opt);
 
+// Forward-declared so regex_to_nfa can build the lookaround sub-NFAs once
+// (F10c); defined below, after build_nfa.
+nfa build_sub_nfa(re_node* node);
+
 inline nfa regex_to_nfa(const std::string& re) {
   return regex_to_nfa(re, std::regex::ECMAScript);
 }
@@ -1070,7 +1085,19 @@ inline nfa regex_to_nfa(const std::string& re, std::regex_constants::syntax_opti
     scan_captures(node->inner);
   };
   scan_captures(n.parse_tree.get());
-  
+
+  // F10c: build the lookaround sub-NFAs once, here, instead of leaving
+  // nfa_match/nfa_search to rebuild them (via build_sub_nfa) on every call.
+  if (n.lookbehind_node) {
+    n.lookbehind_sub_nfa = std::make_shared<nfa>(build_sub_nfa(n.lookbehind_node.get()));
+  }
+  if (n.lookahead_node) {
+    n.lookahead_sub_nfa = std::make_shared<nfa>(build_sub_nfa(n.lookahead_node.get()));
+  }
+  if (n.neg_lookahead_node) {
+    n.neg_lookahead_sub_nfa = std::make_shared<nfa>(build_sub_nfa(n.neg_lookahead_node.get()));
+  }
+
   return n;
 }
 
@@ -1933,9 +1960,12 @@ inline nfa build_sub_nfa(re_node* node) {
 
 // nfa_match: full-string match (like std::regex_match — the whole string must match)
 inline bool nfa_match(const nfa& n, const std::string& str) {
-  nfa lb_nfa  = build_sub_nfa(n.lookbehind_node.get());
-  nfa la_nfa  = build_sub_nfa(n.lookahead_node.get());
-  nfa nla_nfa = build_sub_nfa(n.neg_lookahead_node.get());
+  // F10c: sub-NFAs are built once by regex_to_nfa and referenced here,
+  // rather than rebuilt (via build_sub_nfa) on every match call.
+  static const nfa empty_sub_nfa_;
+  const nfa& lb_nfa  = n.lookbehind_sub_nfa     ? *n.lookbehind_sub_nfa     : empty_sub_nfa_;
+  const nfa& la_nfa  = n.lookahead_sub_nfa      ? *n.lookahead_sub_nfa      : empty_sub_nfa_;
+  const nfa& nla_nfa = n.neg_lookahead_sub_nfa  ? *n.neg_lookahead_sub_nfa  : empty_sub_nfa_;
 
   std::set<int> cur = eps_closure(n, {n.start});
 
@@ -1971,9 +2001,12 @@ inline bool nfa_match(const nfa& n, const std::string& str) {
 // nfa_search: substring match (like std::regex_search — pattern may match anywhere)
 // Respects ^ (only tries from position 0) and $ (only accepts at end of string).
 inline bool nfa_search(const nfa& n, const std::string& str) {
-  nfa lb_nfa  = build_sub_nfa(n.lookbehind_node.get());
-  nfa la_nfa  = build_sub_nfa(n.lookahead_node.get());
-  nfa nla_nfa = build_sub_nfa(n.neg_lookahead_node.get());
+  // F10c: sub-NFAs are built once by regex_to_nfa and referenced here,
+  // rather than rebuilt (via build_sub_nfa) on every search call.
+  static const nfa empty_sub_nfa_;
+  const nfa& lb_nfa  = n.lookbehind_sub_nfa     ? *n.lookbehind_sub_nfa     : empty_sub_nfa_;
+  const nfa& la_nfa  = n.lookahead_sub_nfa      ? *n.lookahead_sub_nfa      : empty_sub_nfa_;
+  const nfa& nla_nfa = n.neg_lookahead_sub_nfa  ? *n.neg_lookahead_sub_nfa  : empty_sub_nfa_;
 
   for (size_t start = 0; start <= str.size(); ++start) {
     if (n.has_start_anchor && start != 0) break;
