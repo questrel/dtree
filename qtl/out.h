@@ -50,8 +50,31 @@ namespace detail{
 #define TRACE(x)
 #endif
 #define NOTRACE(x)
+
+namespace qtl{
+  // WARN sink: invariant-violation diagnostics. Always compiled; runtime
+  // routing. Tests can swap the stream to count warnings (see store.h §42
+  // test). Defined here, before the WARN macro below, because out.h is
+  // included first everywhere and WARN bodies (elsewhere in qtl/) name
+  // qtl::warn_count / qtl::warn() directly.
+  inline std::ostream* warn_stream = &std::cerr;
+  inline unsigned long warn_count = 0;
+  // *warn_stream, or a null-streambuf sink when warn_stream is null, so
+  // WARN bodies can write through qtl::warn() unconditionally without each
+  // call site having to null-check the stream.
+  inline std::ostream& warn(){
+    if(warn_stream) return *warn_stream;
+    struct null_streambuf : std::streambuf {
+      int overflow(int c) override { return c; }
+    };
+    static null_streambuf nullbuf;
+    static std::ostream null_stream(&nullbuf);
+    return null_stream;
+  }
+}
+
 #ifndef WARN
-#define WARN(x) x
+#define WARN(x) do{ ++qtl::warn_count; x }while(0)
 #endif
 #define NOWARN(x)
 namespace qtl{

@@ -2076,8 +2076,8 @@ namespace qtl{
           ++s; ++m; 
  	  NOTRACE( std::cerr << (m.it()!=m.end()) << "," << (s.it()!=s.end()) << "," << std::distance(m.it(),m.end()) << '\n'; ) 
  	  NOTRACE( std::cerr << (m!=m.end()) << "," << (s!=s.end()) << "," << std::distance(m.it(),m.end()) << '\n'; ) 
-	  if( m!=m.end() && !(s!=s.end()) ){ WARN( std::cerr << "*++m=" << *m << "\n"; ) }
-	  if( s!=s.end() && !(m!=m.end()) ){ WARN( std::cerr << "*++s=" << *s << "\n"; ) }
+	  if( m!=m.end() && !(s!=s.end()) ){ WARN( qtl::warn() << "*++m=" << *m << "\n"; ); }
+	  if( s!=s.end() && !(m!=m.end()) ){ WARN( qtl::warn() << "*++s=" << *s << "\n"; ); }
           return m;
         } 
         auto operator!=(const iterator&e){
@@ -2086,20 +2086,20 @@ namespace qtl{
 	    NOTRACE( std::cerr << std::distance(m.it(),m.end()) <<  '\n'; )
 	  if( !(m!=e.m && s!=e.s) ){
             if( srows!=mrows ){
-	      WARN( std::cerr << srows << " != " << mrows << "\n"; )
+	      WARN( qtl::warn() << srows << " != " << mrows << "\n"; );
             }
 	    assert( srows==mrows );
             if( !(m!=m.end()) ){
-                    if( s!=s.end() ){ 
-		      WARN( std::cerr << "m==m.end() but *s=" << *s << "\n" );
-                       assert(!(s!=s.end())); 
-                      } 
+                    if( s!=s.end() ){
+		      WARN( qtl::warn() << "m==m.end() but *s=" << *s << "\n"; );
+                       assert(!(s!=s.end()));
+                      }
 
                mrows.clear();
             }
 	    if( !(s!=s.end()) ){
                  if( m!=m.end() ){
-		   WARN( std::cerr << "s==s.end() but *m=" << *m << "\n" );
+		   WARN( qtl::warn() << "s==s.end() but *m=" << *m << "\n"; );
 		   TRACE( std::cerr << "srows = " << srows << "\n" << "mrows = " << mrows << "\n"; )
                        assert(!(m!=m.end()));
                   } 
@@ -3003,6 +3003,50 @@ using namespace lex::literals;
       }
       assert(!got.count(qtl::row{"a"_s}) && !got.count(qtl::row{"e"_s}));
       std::cerr << "§41 F13 chained comparison test PASSED (" << got.size() << " rows)\n";
+    }
+
+    // §42 A1: WARN runtime sink (out.h). Two checks:
+    // (a) the suite's own happy-path queries never trigger a WARN(...) call
+    //     -- WARN sites (tree.h Xfunc fallthrough, store.h dedup_search's
+    //     model/store divergence checks) fire only on genuine invariant
+    //     violations, so a normal §37-style insert+query round trip should
+    //     leave warn_count unchanged. Route warn_stream to nullptr (via
+    //     qtl::warn()'s null-streambuf fallback) for the duration so a
+    //     false-positive warning wouldn't spam stderr, and confirm the
+    //     count.
+    // (b) the WARN macro/sink mechanism itself: swap in an ostringstream
+    //     and invoke WARN(...) directly -- both the counter and the
+    //     stream-redirection must work, independent of any store logic.
+    {
+      unsigned long before = qtl::warn_count;
+      qtl::warn_stream = nullptr;
+      {
+        // qtl::test instances share one backing store within a process run
+        // (see SONNET_FIX_INSTRUCTIONS.md / CODEBASE_GUIDE.md), so a
+        // prefix-less query here would also pick up rows inserted by
+        // earlier §-blocks; query cpl.s directly with the specific rows
+        // just inserted instead of asserting an exact result count.
+        qtl::test wpl;
+        wpl[qtl::row()] = qtl::row{"warnsink_x"_s};
+        wpl[qtl::row()] = qtl::row{"warnsink_y"_s};
+        std::set<qtl::row> seen;
+        for( auto r : wpl.s[qtl::row{"warnsink_x"_s}] ){ seen.insert(r); }
+        for( auto r : wpl.s[qtl::row{"warnsink_y"_s}] ){ seen.insert(r); }
+        assert(seen.count(qtl::row{"warnsink_x"_s}));
+        assert(seen.count(qtl::row{"warnsink_y"_s}));
+      }
+      qtl::warn_stream = &std::cerr;
+      assert(qtl::warn_count == before);
+      std::cerr << "§42a WARN silent-stream suite-path test PASSED (0 warnings)\n";
+
+      std::ostringstream oss;
+      qtl::warn_stream = &oss;
+      unsigned long before2 = qtl::warn_count;
+      WARN( qtl::warn() << "x"; );
+      qtl::warn_stream = &std::cerr;
+      assert(qtl::warn_count == before2 + 1);
+      assert(oss.str() == "x");
+      std::cerr << "§42b WARN macro unit test PASSED\n";
     }
 
     exit(0);

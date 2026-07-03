@@ -215,7 +215,7 @@ class operation{
     using nfa_cache_t=std::map<std::string,qtl::nfa>;
     operator operand_t()const{ 
       if( cachevalue ){ return *cachevalue; }
-      WARN( std::cerr << "warning: control may reach end of non-void function\n"; );
+      WARN( qtl::warn() << "warning: control may reach end of non-void function\n"; );
       return operand_t();
     }
   struct ps:public std::string{

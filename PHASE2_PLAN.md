@@ -199,8 +199,50 @@ the set) is a separate decision after fuzz soak — not in this batch.**
 - Anything BLOCKED gets folded back into this plan with findings inline.
 
 ## Status
-- Batch A: in progress
-  - A1: pending
+- Batch A: DONE (all 4 items)
+  - A1: DONE this commit — replaced `#define WARN(x) x` with the runtime sink
+    from the plan (`qtl::warn_stream`, `qtl::warn_count`, `qtl::warn()`
+    returning `*warn_stream` or a null-streambuf `std::ostream` when
+    `warn_stream` is null), defined in `qtl::` at the top of `out.h`'s
+    macro block, before `#define WARN(x) do{ ++qtl::warn_count; x
+    }while(0)` (kept inside `#ifndef WARN` for `-DWARN` override).
+    Audited every `WARN(` call site in `qtl/` (grep across the whole tree,
+    not just the ~dozen estimated in the plan) — found exactly 6, all in
+    `qtl/tree.h:218` and `qtl/store.h:2079/2080/2089/2094/2102`, all naming
+    `std::cerr` directly; rewrote each to `qtl::warn()`.
+    Deviation from the plan's literal macro text: the do/while(0) form is a
+    complete statement requiring its own trailing `;`, but the codebase's
+    existing WARN call-site convention puts the semicolon *inside* the
+    macro argument (`WARN( std::cerr << ...; )`) with no semicolon after
+    the closing paren at several sites — that combination doesn't compile
+    with do/while (verified by building: first attempt, semicolon moved
+    outside only, failed with "expected ';' after expression" since the
+    streamed expression inside the block then lacked its own terminator).
+    Fixed by giving all 6 call sites both an inner `;` (terminates the
+    statement inside the do-block) and an outer `;` after the closing paren
+    (terminates the do-while) — e.g.
+    `WARN( qtl::warn() << "...\n"; );`. This matches what tree.h:218
+    already had before this change (which is why it, alone, needed no
+    outer-semicolon edit, only the std::cerr->qtl::warn() rewrite).
+    Added store.h §42 (two sub-tests, after §41, before `exit(0)`):
+    §42a sets `warn_stream=nullptr`, runs an insert+prefix-query round trip
+    on a fresh `qtl::test` (using distinct row values and per-value prefix
+    queries, not a prefix-less select-all, to avoid the shared-backing-store
+    caveat — an earlier draft asserted an exact result count via a
+    prefix-less query and failed because it also picked up rows from
+    earlier §-blocks), restores the stream, and asserts `warn_count`
+    unchanged (0 warnings from a normal suite path). §42b swaps in an
+    `ostringstream`, calls `WARN( qtl::warn() << "x"; );` directly, and
+    asserts both `warn_count` incremented by 1 and the stream received
+    "x".
+    Verify: full suite builds+runs (8/8, exit codes unchanged); §42a/§42b
+    both print PASSED; `-DDEBUG` build of store.test.out (TRACE untouched,
+    still restored per F8) builds and runs clean; sanity-checked
+    `-DWARN(x)=` external override still compiles and takes effect (§42b
+    then legitimately fails its own assertion, since it assumes default
+    WARN semantics — that failure is proof the override worked, not a
+    regression; not part of the standard gate). `make check` green
+    (all 9 entries); full 8-binary regression gate green throughout.
   - A2: DONE 42f861e — added `tests-manifest` (8 lines, `<name> <exit-code>`)
     and a `check:` target in `makefile` that depends on
     `$(addsuffix .test.out,$(CHECK_NAMES))` (rebuilds missing/deleted
