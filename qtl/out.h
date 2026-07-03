@@ -43,10 +43,16 @@ namespace detail{
 #endif
 
 #include "fileno.h"
-// TRACE/NOTRACE removed for C++20 compatibility - use debugger instead
+#ifdef DEBUG
+#define TRACE(x) x
+#endif
+#ifndef TRACE
 #define TRACE(x)
+#endif
 #define NOTRACE(x)
-#define WARN(x)
+#ifndef WARN
+#define WARN(x) x
+#endif
 #define NOWARN(x)
 namespace qtl{
 

@@ -194,6 +194,22 @@ are the real incompatibility, and they're dead until -DDEBUG anyway).
 **Verify**: normal build + `-DDEBUG` build both compile; force a store/mirror
 divergence in a test and confirm the WARN prints.
 
+**Status**: DONE b2a1897 — restored the conditional
+`#ifdef DEBUG`/`#ifndef TRACE`/`#ifndef WARN` block verbatim from the plan;
+left `NOWARN(x)` as the unconditional no-op it already was (unused anywhere in
+the tree, not mentioned in the plan's replacement block). `make all` with
+`-DF2_PENDING` builds all 8 `*.test.out` targets clean (no TRACE body needed
+fixing under C++20 — all NOTRACE/TRACE call sites across out.h/lattice.h/etc.
+compiled fine once un-gated). A `-DDEBUG` rebuild of store.test.out also
+compiles clean and runs to completion (10k+ lines of TRACE output, still ends
+at the expected §39 KNOWN FAILURE line, exit 0) — confirms no stale
+TRACE-body incompatibility. Confirmed WARN/TRACE gating semantics directly
+with a standalone scratch TU (`#include "qtl/out.h"` + `WARN(...)` +
+`TRACE(...)`): without `-DDEBUG`, only `WARN_FIRED` prints; with `-DDEBUG`,
+both `WARN_FIRED` and `TRACE_FIRED` print — matches the spec (WARN on by
+default/overridable via `#define WARN` before include, TRACE only under
+`-DDEBUG`).
+
 ### F9. ODR hazard: non-inline definitions in re_interval.h, included by tree.h
 `qtl/tree.h:13` includes `../re_and/re_interval.h`, whose free functions
 (`regex_to_nfa` :960/:964, `nfa_intersects_interval` :1547, `nfa_match` :1909,
