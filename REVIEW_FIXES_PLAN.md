@@ -143,6 +143,19 @@ alone fails to compile (verified).
 `<iterator>`, `<cstddef>`.
 **Verify**: `clang++ -std=c++20 -fsyntax-only` on a TU containing only the include.
 
+**Status**: DONE e014bd4 — added the six
+includes to `qtl/std20_recursive_generator.hpp`. A scratch TU
+(`#include "qtl/generator.h"` only) compiled from repo root with
+`-std=c++20 -fsyntax-only -I/opt/homebrew/include
+-isystem/opt/homebrew/opt/llvm/include/c++/v1` (no `-I.`) now exits 0;
+confirmed the test is meaningful by re-running the same command against the
+pre-fix tree (`git stash`), which fails with `no member named 'terminate' in
+namespace 'std'` at std20_recursive_generator.hpp:31 as expected. Rebuilt
+store.test.out (`-DF2_PENDING`) from a clean binary (the generic `%.test.out`
+makefile pattern doesn't track this header as a prerequisite — that's F12, not
+mine) — compiles clean, runs to the expected §39 KNOWN FAILURE line, no
+fallout.
+
 ### F8. WARN/TRACE gutted to unconditional no-ops
 `qtl/out.h:46-49` — previously `WARN(x) x` by default (overridable `#ifndef`) and
 `TRACE(x) x` under `-DDEBUG`. Now all empty unconditionally: store/mirror

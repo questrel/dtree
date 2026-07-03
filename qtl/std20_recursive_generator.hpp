@@ -4,6 +4,12 @@
 // Include via qtl/generator.h, not directly.
 #include <coroutine>
 #include <cassert>
+#include <exception>
+#include <utility>
+#include <memory>
+#include <type_traits>
+#include <iterator>
+#include <cstddef>
 
 // C++20 recursive_generator — direct port of cppcoro's m_root/m_parentOrLeaf design.
 // Correctly handles: co_yield value; co_yield nested_generator;
