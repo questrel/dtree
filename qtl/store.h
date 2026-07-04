@@ -35,6 +35,37 @@ template<typename T>
 namespace qtl {
 #define NOELIDECOLUMN
 //class path;
+
+// Phase2 C1: per-query traversal counters (ARCH §6/F10d observability).
+// Same pattern as A1's warn_count (out.h) -- plain inline globals, always
+// compiled, resettable from test code. Incremented at the four traversal
+// sites in store::search_vertex / store::search_leaf (dedup_search calls
+// search_vertex and adds no counted work of its own beyond what
+// search_vertex/search_leaf already count). Printed under TRACE; read
+// directly by test code (qtl::traversal_stats::...).
+struct traversal_stats {
+  // search_vertex() invoked (once per lattice vertex visited, leaf or interior).
+  inline static unsigned long vertices_visited = 0;
+  // interior vertex child pruned: e.admits(p2) == kleen::F before recursing.
+  inline static unsigned long vertices_pruned = 0;
+  // search_leaf() considered a row (called satisfies() on it).
+  inline static unsigned long leaf_rows_evaluated = 0;
+  // search_leaf() row satisfied the predicate and was co_yield-ed.
+  inline static unsigned long rows_yielded = 0;
+  static void reset(){
+    vertices_visited = 0;
+    vertices_pruned = 0;
+    leaf_rows_evaluated = 0;
+    rows_yielded = 0;
+  }
+  static void print(std::ostream &os = std::cerr){
+    os << "traversal_stats{vertices_visited=" << vertices_visited
+       << ", vertices_pruned=" << vertices_pruned
+       << ", leaf_rows_evaluated=" << leaf_rows_evaluated
+       << ", rows_yielded=" << rows_yielded << "}\n";
+  }
+};
+
 class store {
   /*
       usage:
@@ -1840,6 +1871,7 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
   }
 #endif
   static  recursive_generator<qtl::row> search_vertex(const lattice &l,const path &p,const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e){
+    ++traversal_stats::vertices_visited;
     TRACE(std::cerr << __PRETTY_FUNCTION__ << " " << __LINE__ << '\n';)
       TRACE(std::cerr << "l.m=" << l.m << '\n';)
       TRACE(std::cerr << "*l.m=" << *l.m << '\n';)
@@ -1859,7 +1891,7 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
           TRACE(std::cerr << s << "\n"; )
 	  auto p2 = p+segment(d,s);
 	  TRACE(std::cerr << p2 << "\n"; )
-	  if( e.admits(p2) == kleen::F ) continue;
+	  if( e.admits(p2) == kleen::F ){ ++traversal_stats::vertices_pruned; continue; }
 	  co_yield search_vertex(l, p2, e);
 	}
     }
@@ -1899,13 +1931,16 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
       std::string encoded = (std::string)(lex::string)r;
       if( seen.insert(encoded).second ) co_yield r;
     }
+    TRACE( traversal_stats::print(std::cerr); )
   }
   static recursive_generator<qtl::row> search_leaf(const rows &r, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e){
     TRACE(std::cerr << __PRETTY_FUNCTION__ << "(" << r << "," /* << e->stringify() */ << ") " << __LINE__ << '\n'; )
       for( auto i:r ){
 	TRACE(std::cerr << "i = " << i << "\n"; );
 	//	TRACE(std::cerr << "path(),i) = " << (path(),i) << "\n"; );
+	++traversal_stats::leaf_rows_evaluated;
 	if( (path(),i).satisfies(e) == kleen::T ){
+	  ++traversal_stats::rows_yielded;
 	  TRACE( std::cerr<< "co_yield i\n"; )
 	  co_yield i;
 	}else{

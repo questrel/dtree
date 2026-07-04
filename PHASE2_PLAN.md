@@ -148,6 +148,195 @@ still evaluates per row.
 - **STOP: commit counters only; write findings into PHASE2_PLAN.md under this
   section; report back and WAIT for supervisor review before C2.**
 
+### C1 findings (2026-07-03)
+
+**Counters added**: `qtl::traversal_stats` (store.h, namespace-qtl scope, right
+before `class store`) — four `inline static unsigned long` members
+(`vertices_visited`, `vertices_pruned`, `leaf_rows_evaluated`, `rows_yielded`),
+`reset()`, `print()`. Incremented at: `search_vertex()` entry (visited, once
+per vertex whether leaf or interior); the interior child-pruning branch
+(`if( e.admits(p2) == kleen::F )`, now also `++vertices_pruned` before
+`continue`); `search_leaf()`'s per-row loop (`++leaf_rows_evaluated` before the
+`satisfies()` call, `++rows_yielded` in the `kleen::T` branch before
+`co_yield`). `dedup_search()` prints the stats under `TRACE` right before it
+returns (no counting of its own — it adds no traversal work beyond what
+`search_vertex`/`search_leaf` already count). No behavior change; verified
+`make check` and `store.test.out` (reaches §43 PASSED) both green with the
+counters in place.
+
+**Investigation method**: a throwaway TU (`c1_investigate.cpp`, not
+committed — removed after use) `#include`s `qtl/store.h` directly (so the
+file's own guarded self-test `main()` does not compile in, since
+`__INCLUDE_LEVEL__` is then 1) and builds a fresh `qtl::store` with the
+1,110-key single-column set (`a`..`j`, 10 letters × {1,2,3} chars =
+10+100+1000 = 1110), matching the store used for the 13,698-evaluation number
+already recorded in `ARCH_RECOMMENDATIONS.md`/`REVIEW_FIXES_PLAN.md`.
+
+**(1) Comparison predicate `col < "e"` — baseline (normal insert, no manual
+changes)**:
+```
+got.size()=444
+traversal_stats{vertices_visited=1, vertices_pruned=0, leaf_rows_evaluated=1110, rows_yielded=444}
+```
+`vertices_visited=1` for every query tried (comparison and MATCH alike, see
+below) — **the store never has more than one vertex**. Root cause, traced to
+source: `store::search_vertex`'s interior branch is only reachable from a
+non-leaf `vertex` (`v->is_leaf()==false`, i.e. `divs()` populated), and the
+*only* mechanism that ever creates such a vertex is `store::split(ki,i,b)`
+(store.h ~1303, the 3-arg "committing" overload). Its sole caller,
+`store::split(ki)` (1-arg, store.h ~1260), is invoked from
+`lattice::iterator::operator++` on leaf exhaustion (store.h ~983,
+`split(*this)`), but **its own commit calls are commented out**
+(store.h ~1296-1299: `// if( auto b = partcount(...); ...){ split(ki,i,b); return; }`).
+The class's own comment block (store.h ~870-876) confirms this is a known,
+documented stub: *"The split optimisation is not yet complete — split()
+currently only collects candidates without committing."* Consequently: **every
+store built via the normal insert path (`lval::operator=(const row&)`, which
+itself bypasses splitting entirely via `lattice::iterator(predicate,true)`'s
+`lval=true` short-circuit) is, and always has been, a single flat leaf** —
+this is true for every existing store.h test block (§37, §38, §39b, §41,
+etc.), not specific to this 1,110-key case. So: **comparison predicates get
+no interior pruning today either** — not because comparisons take a different
+(point-only) code path from MATCH, but because there is no interior structure
+for *any* predicate to prune through. `path.h` prefix-based pruning
+(`requirements::admits`, path.h ~266) is a separate, row-prefix-only
+mechanism (table namespacing) and doesn't touch per-column value pruning.
+
+**(2) MATCH predicate — baseline**: identical shape.
+```
+col MATCH "aaa": got.size()=1,   traversal_stats{vertices_visited=1, vertices_pruned=0, leaf_rows_evaluated=1110, rows_yielded=1}
+col MATCH "a..": got.size()=100, traversal_stats{vertices_visited=1, vertices_pruned=0, leaf_rows_evaluated=1110, rows_yielded=100}
+```
+Confirms the prior "13,698 point evals, zero intervals" finding, and shows
+it generalizes: MATCH is in no way singled out — every predicate type sees
+`vertices_visited=1` today.
+
+**(3) Construction site of the per-column `V1`/`intvec` passed to
+`optexpr::admits`** — there are exactly two call sites, and they build the
+`intvec` completely differently:
+- **Interior** (`store::search_vertex`, store.h ~1893,
+  `if( e.admits(p2) == kleen::F )`): `p2` is a `qtl::path` (`vector<interval>`
+  base). `admits(const V1&)` takes `intvec<lex::scalar>`; `path` implicitly
+  upcasts to its `vector<interval>` base and that binds to
+  `qtl::intvec<T>::intvec(const std::vector<iT>&i)` (interval.h:1307-1313) —
+  the **interval-only** constructor. This *does* carry genuine (possibly
+  unbounded) per-column ranges straight from the accumulated path segments —
+  when there *is* a path to carry them (see the crash below, though — the
+  path argument itself has a lifetime bug, see finding below).
+- **Leaf** (`store::search_leaf`, store.h ~1939 `(path(),i).satisfies(e)`,
+  and the dead `co_search_leaf` at ~1462 identically): `path()` **default-
+  constructs an empty path**, not the leaf's real path — safe only because
+  `NOELIDECOLUMN` means leaf rows are always full rows, so no path-derived
+  point values are actually needed. `path::operator,(const vector<lex::scalar>&)`
+  (path.h:94) builds a `pathspec` from `(empty path, row)`, which binds
+  `qtl::intvec<T>::intvec(const std::vector<iT>&i, const std::vector<T>&s)`
+  (interval.h:1319-1349) — the **path-interval-or-row-scalar** constructor.
+  Because the path operand (`I`) is always empty here, every column index
+  fails `x < I->size()` and falls to the `iT(S[x])` branch
+  (interval.h:1329) unconditionally — **always a point**, wrapping the row's
+  actual scalar, for every predicate type. This is why every real query today
+  (which only ever has the one leaf) evaluates every predicate — comparison,
+  MATCH, everything — one point-row at a time.
+
+**Additional finding (not asked for directly, but load-bearing for C2): the
+eval-level MATCH/comparison machinery itself is correct; the blockers are
+structural**. To check whether `admits()` would *actually* prune correctly if
+given a real interior vertex (since none exist today to observe), a second,
+manual experiment hand-built one interior vertex (bypassing the inert
+`split()` commit path entirely, replicating exactly the shapes
+`split(ki,i,b)` would have produced: two child leaves partitioned at a real
+`hints()`-derived boundary for `"e"`, one parent `vertex` holding
+`vector<splits>` recording the split) directly on `qtl::store::root`. Querying
+through the normal entry point (`store::lval::begin()`) then **crashed**
+(`std::length_error: vector`, `libc++abi` abort) on the *second* child segment
+of the interior loop, confirmed via `lldb` backtrace to originate in
+`qtl::path::operator+` (path.h:57, `path ret = *this;`) copy-constructing a
+corrupted vector. Root cause, isolated by comparison: this is **a pre-existing,
+previously-undiscovered coroutine dangling-reference bug**, distinct from
+(and not fixed by) the already-documented `lval::begin()` lifetime trap in
+CODEBASE_GUIDE.md. `store::search_vertex`/`store::dedup_search` (store.h
+~1873, ~1916) take `const path &p` — a coroutine parameter, so the coroutine
+frame stores only a reference, never a copy. `store::lval::begin()` (store.h
+~1712) constructs the *first* call with a `{}` **temporary** path argument
+(`iterator(this,*(this->l),{},this->predicate.expr())`); that temporary's
+lifetime ends at the close of the full-expression — effectively immediately,
+since these generators use `suspend_always` initial-suspend and run no body
+before the constructor returns — so `p` is already dangling by the time the
+generator body first executes. This has been invisible until now purely
+because the sole (root) vertex has always been a leaf: `p` is dereferenced
+exactly once, via a map lookup (`(*(l.m))[p]`) that happens to tolerate a
+destroyed-but-still-zeroed empty vector, and is never touched again inside
+`search_leaf` (which doesn't take `p` at all). The moment an interior vertex
+exists and the loop reaches its *second* child (`p+segment(d,s)`,
+store.h ~1893), the destroyed temporary's memory — reused in the interim by
+the first recursive call's stack/coroutine-frame activity — comes back
+holding a garbage `size()`, and `path`'s copy constructor throws.
+**Confirmation**: re-running the identical manual-split query by calling
+`qtl::store::dedup_search(*qtl::store::rp, p0, e)` directly with a **named
+lvalue** `path p0{}` (bypassing `lval::begin()`'s temporary-argument
+construction, changing nothing else) succeeds cleanly for *both* predicate
+types:
+```
+cmp   col<"e"    : got.size()=444, traversal_stats{vertices_visited=2, vertices_pruned=1, leaf_rows_evaluated=444, rows_yielded=444}
+match col MATCH "aaa": got.size()=1,   traversal_stats{vertices_visited=2, vertices_pruned=1, leaf_rows_evaluated=444, rows_yielded=1}
+```
+This proves, with numbers, that **`admits()`/`eval()` already prune correctly
+at interior vertices for both comparison and MATCH** once (a) an interior
+vertex exists and (b) the dangling-path-reference bug is avoided:
+`vertices_pruned=1` in both cases (the `["e",+∞)` child, correctly rejected —
+for MATCH this means `Xmatch`'s `!v[0].is_point()` branch, i.e.
+`nfa_intersects_interval`, was reached with a genuine unbounded interval and
+returned the correct answer), and the surviving leaf's row count (444) and
+per-predicate results (444/444 for the comparison, 1/1 for MATCH `"aaa"`)
+exactly match the un-split baseline — no rows lost.
+
+**(c) Assessment for C2** (and, incidentally, C3):
+1. **Hard prerequisite, likely predates C2's stated scope**: no interior
+   lattice vertex is ever created by anything reachable today. C2's planned
+   OP_TABLE `prunes`/`transparent`/`opaque` wiring changes *what `admits()` is
+   asked*, but there is currently nothing for it to prune *through* — every
+   query will keep showing `vertices_visited=1` regardless of that wiring
+   until something re-enables (or replaces) `store::split(ki)`'s commented-out
+   commit calls (store.h ~1294-1299, needs `choosesplit`/`partcount` finished)
+   or otherwise causes `divs()`-bearing vertices to exist. Recommend either
+   folding a minimal "make splitting real" step into C2, or treating it as a
+   separate prerequisite item before C2's counters can show `pruned>0` — as
+   currently scoped (wiring `hints()`/`admits` only) C2 cannot pass its own
+   §44 "counters must show pruned>0" verify gate.
+2. **New bug, must be fixed as part of (or immediately before) C2**: the
+   coroutine dangling-`path`-reference bug above. Recommended fix (not
+   applied here — report-only): change `search_vertex`/`dedup_search`'s
+   `path` parameter from `const path&` to pass-by-value (so the coroutine
+   frame owns a copy), and audit the `lattice`/`optexpr` parameters on the
+   same functions for the identical risk (both are also `const&`; `lattice`
+   is likely safe today since callers pass `*(long-lived shared_ptr)`, but
+   `optexpr` deserves the same scrutiny CODEBASE_GUIDE.md already gives it
+   for the double-construction case — this is the single-construction case,
+   not previously considered). Without this fix, C2's first genuinely
+   prune-capable query will crash exactly as reproduced above.
+3. **No eval-level changes needed for MATCH**: confirmed above,
+   `admits()`/`Xmatch`'s interval branch already computes the correct kleen
+   value given a real interval operand. C2's actual remaining work is
+   exactly what ARCH §6 describes: make `hints()`/requirements construction
+   table-driven so MATCH (and comparisons, which already work once nodes
+   exist) both get wired into per-vertex `admits()` by construction — today
+   `optree::hints()` (tree.h ~1102-1136) only handles
+   `equal_to/not_equal_to/less/greater/less_equal/greater_equal` plus
+   `logical_and/or/not` recursion; MATCH/SEARCH fall through its `default:`
+   no-op and contribute no split candidates. SEARCH is confirmed correctly
+   `opaque` for now: `Xsearch` (tree.h ~593) unconditionally returns
+   `V(nullptr)` (U) whenever the column operand isn't a point — there is no
+   interval branch to reach yet, matching the plan's own C3 deferral.
+4. **Secondary latent risk worth a one-line flag for C2, not this item**:
+   `qtl::intvec<T>`'s interval-only constructor's `at_` lambda
+   (interval.h:1309, `return (*I)[x];`) does no bounds check. For a predicate
+   referencing a column index at/beyond the current path's length (e.g. a
+   multi-column predicate where one column hasn't been split yet), the
+   interior `e.admits(p2)` call would index `path` out of bounds — did not
+   surface in this single-column 1,110-key store (column 0 is always present
+   once any split on it exists) but should be checked once C2 makes
+   multi-column interior pruning real.
+
 ### C2. Wire MATCH (and comparisons if broken) into interval pruning
 Design intent (adjust to C1 findings): requirements/hints construction walks
 OP_TABLE capability declarations instead of a hard-coded comparison list. Add
