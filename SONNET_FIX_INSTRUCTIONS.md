@@ -1,5 +1,13 @@
 # Instructions: executing REVIEW_FIXES_PLAN.md (Sonnet batches)
 
+> **HISTORICAL (2026-07-04)**: all F1–F13 batches herein are COMPLETE, and
+> Phase 2 (PHASE2_PLAN.md) is complete through C2b. Stale details below:
+> the `-DF2_PENDING` flag no longer exists (F2 landed; §39's assert is
+> unconditional); the not-yours lists reference since-completed items. The
+> build mechanics (no `-I.`, stdin, exit codes) and working rules remain
+> accurate and are referenced by PHASE2_PLAN.md — read this file for those,
+> not for task assignments.
+
 You are executing a subset of `REVIEW_FIXES_PLAN.md` (read it first — each item
 there has the defect, fix shape, and verify step; this file adds ordering,
 build mechanics, and guardrails). Also read `CODEBASE_GUIDE.md` before touching

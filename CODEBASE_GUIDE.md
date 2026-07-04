@@ -77,7 +77,6 @@ because they hit EOF immediately. In fuzz mode the external driver provides the 
 | `qtl/container.h` | Container types | Yes |
 | `qtl/radix_map.h` | Radix map (used by store internals) | Yes |
 | `qtl/std20_recursive_generator.hpp` | C++20 coroutine generator — **active implementation** | Yes |
-| `qtl/std20_recursive_generator.hpp.OLD` | Pre-rewrite generator — kept for reference | Dead (reference only) |
 | `cppcoro.ARCHIVE/` | cppcoro generator — C++17/experimental path, archived 2026-03-30 | Archived (not in active source tree) |
 
 ---
@@ -337,19 +336,27 @@ Holds `shared_ptr<lattice>` and `path::requirements predicate`.
 `co_search_vertex` / `co_search_leaf`. Also **appears dead**. These member functions
 still use the `co_yield nested_gen` idiom (now correct but the class is superseded).
 
-### `search_vertex` / `search_leaf` / `dedup_search` (store.h ~line 3176)
+### `search_vertex` / `search_leaf` / `dedup_search` (store.h, grep for signatures)
 
-`search_leaf(rows, expr)` → `recursive_generator<row>`: yields rows from a leaf that
-satisfy the predicate.
+`search_leaf(lattice, path, expr)` → `recursive_generator<row>`: yields rows from a
+leaf that satisfy the predicate. Since Phase 2 C2b it also accumulates per-leaf
+`sample<row> pass/fail` and triggers `split_leaf()` on leaf exhaustion — adaptive
+splitting (DESIGN_NOTES §14c) is live; queries teach the store where to split.
 
 `search_vertex(lattice, path, expr)` → `recursive_generator<row>`: recursively
-traverses the trie, yielding all matching rows.
+traverses the lattice, pruning subtrees whose interval fails `e.admits(p2)`
+(comparisons and, with F2's ±ε boundary flags, MATCH), yielding matching rows.
+`path` is taken BY VALUE — coroutine params bound to caller temporaries dangle
+(C2a); see the comment at the signature before changing any of these.
 **Currently uses `co_yield nested_gen` (idiomatic form)**. A `#if 0` block at ~line
 3198 preserves the flattened `for(auto r : ...) co_yield r` form that was used as a
 workaround when the std20 generator was broken. The comment explains the history.
 
-`dedup_search(lattice, path, expr)` → `recursive_generator<row>`: wraps
-`search_vertex`, filters duplicates via `std::set<row>`. Needed because the lattice
+`dedup_search(lattice, path, expr)` → `recursive_generator<row>`: the outermost
+query entry point (takes `path`/`optexpr` by value — C2a); wraps `search_vertex`,
+filters duplicates via an `unordered_set` of the rows' canonical encoded bytes
+(F11 short-term; memory still O(distinct results) — canonical-path traversal,
+DESIGN_NOTES §31, remains the designed replacement). Needed because the lattice
 can yield the same row from multiple paths (lattice overlaps).
 
 ---

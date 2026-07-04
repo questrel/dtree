@@ -404,12 +404,12 @@ keeps them from disappearing again.
 | 3 | Add qtl/generator.h | Medium | Low | Tiny | DONE |
 | 4 | Split store.h | Low-Medium | Medium | Large | DONE (path.h/lattice.h/row.h) |
 | 5 | Document std20 vs cppcoro status | Low | Low | Tiny | DONE (header comments) |
-| 6 | Pruning contract in OP_TABLE + observability | High | Medium | Medium | open — after F2, with F10d |
-| 7 | Split cachevalue into binding/memo | High | Low-Med | Small | open — after F3 |
-| 8 | Promote regex engine; layering rule | High/Med | Low | Small-Med | open — F9 is the short-term half |
-| 9 | Always-compiled WARN with runtime sink | High | Low | Small | open — extends F8 |
-| 10 | Canonical-path dedup, staged | Med-High | Med | Large | open — F11 is step 1 |
-| 11 | make check + manifest + auto-deps | Medium | Low | Small | open — F12 restores, 11 hardens |
+| 6 | Pruning contract in OP_TABLE + observability | High | Medium | Medium | MOSTLY DONE (Phase2 C1/C2a/C2b: counters live, splitting+pruning live; C2c table column still open) |
+| 7 | Split cachevalue into binding/memo | High | Low-Med | Small | DONE (Phase2 B1: memo + constant_subtree + functab pure flags) |
+| 8 | Promote regex engine; layering rule | High/Med | Low | Small-Med | inline half DONE (F9); move to qtl/ still open |
+| 9 | Always-compiled WARN with runtime sink | High | Low | Small | DONE (Phase2 A1: qtl::warn()/warn_count, §42 tests) |
+| 10 | Canonical-path dedup, staged | Med-High | Med | Large | step 1 DONE (F11 digest set); checker (D1) open |
+| 11 | make check + manifest + auto-deps | Medium | Low | Small | DONE (F12 + Phase2 A2: tests-manifest, check target) |
 
 Sequencing: the Sonnet batches in SONNET_FIX_INSTRUCTIONS.md land the
 down-payments (F8→9, F9→8, F11→10 step 1, F12→11). The two design efforts

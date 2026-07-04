@@ -138,8 +138,10 @@ looked up in the static `optable` for arity, eval function, and stringify functi
 **Role 2 — Literal value storage**: `optional<V> cachevalue`. For `lit` nodes, this
 holds the literal's value directly. It is NOT lazily computed — for literals it is
 set at construction and never changes. The name "cache" is misleading for this use.
-For computed operations, the cache update is disabled (commented out) to avoid
-stale values when the same expression tree is evaluated over multiple rows.
+For computed operations, result caching now lives in a separate `memo` slot
+gated by the structural `constant_subtree` flag (Phase 2 B1; see §35) — the
+old commented-out `cachevalue` write is gone, and per-row expressions can
+never be frozen by construction.
 
 **Role 3 — Name/scope binding**: `optional<string> identifier` (for `name` and
 `column` nodes — which named variable or column number), and `optional<symbol_table>
@@ -435,7 +437,20 @@ values.
 
 ---
 
-## 14c. Dynamic trie rebalancing based on query workload — envisioned, not implemented
+## 14c. Dynamic trie rebalancing based on query workload — IMPLEMENTED (first cut, 2026-07-04)
+
+**Status update (Phase 2, C2b — see PHASE2_PLAN.md)**: the adaptive scheme is
+now live. It had been fully disabled since the C++20 migration (30911f3
+commented out the committing `split()` call, and the coroutine query engine
+never carried over the old iterator's pass/fail sampling — every store was a
+single leaf, all queries linear scans). As of commits 2140957/7634db6:
+`search_leaf` accumulates per-leaf `sample<row> pass/fail` as the predicate
+tests rows, and on leaf exhaustion `split_leaf()` partitions the leaf at the
+boundary `partcount()` chooses from the query's hints — queries teach the
+store where to split, per the original design below. Not yet ported:
+the confluence merge case (shape-only difference); `choose()` uses a
+first-populated-dimension heuristic, not workload frequency.
+
 
 The trie currently partitions on dimensions in a fixed order (defaulting to leftmost).
 A harder optimisation would have nodes dynamically restructure themselves as information
@@ -1140,7 +1155,15 @@ handled entirely at the SQL parsing layer?
 
 ---
 
-## 35. `cachevalue` — disabled eval caching
+## 35. `cachevalue` — disabled eval caching — RESOLVED (Phase 2 B1, 2026-07-04)
+
+**Status update**: the "static analysis pass" this section called for now
+exists: `compute_constant_subtree()` (tree.h) marks nodes with no columns,
+no unresolved names, and only pure functab calls (`functab` entries carry a
+`pure` flag; PRINT is impure); `operation::eval()` memoizes exactly those
+nodes in a separate `memo` slot, while `cachevalue` remains the binding/
+literal slot. The original analysis follows.
+
 
 In `tree.h`, the `operation::eval()` method contains:
 
