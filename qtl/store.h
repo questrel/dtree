@@ -1500,7 +1500,7 @@ public:
     TRACE( std::cerr << __FUNCTION__ << " co_return;\n"; )
       co_return;
     };
-    /*static*/ auto co_search_vertex(const path &p)->recursive_generator<qtl::row>{
+    /*static*/ auto co_search_vertex(path p)->recursive_generator<qtl::row>{ // C2a: by value (see search_vertex)
       TRACE(std::cerr << __PRETTY_FUNCTION__ << '\n';)
     NOTRACE(std::cerr << l->m << '\n';)
     NOTRACE(std::cerr << *l->m << '\n';)
@@ -1832,7 +1832,10 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
       std::cerr << x << "\n";
     }
 #endif
-    for( auto x:search_vertex(root,{},e) ){
+    // C2a: materialize an lvalue for the by-ref `e` param — the expr→optexpr
+    // conversion at the old call was a dangling temporary; `p` is by value.
+    qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> oe(e);
+    for( auto x:search_vertex(root,{},oe) ){
       std::cerr << x << "\n";
     }
   }
@@ -1870,7 +1873,16 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
     co_return;
   }
 #endif
-  static  recursive_generator<qtl::row> search_vertex(const lattice &l,const path &p,const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e){
+  // C2a: `p` is BY VALUE — coroutine parameters taken by reference are the
+  // classic C++20 trap: the frame outlives the call expression, so a ref
+  // bound to a temporary (`{}` at the lval::begin() boundary; argument
+  // temporaries like `p+segment(..)` are NOT lifetime-extended by range-for
+  // before C++23/P2718) dangles on the first resume after suspension.
+  // `l` and `e` stay by reference deliberately: they must chain to an owner
+  // that outlives the generator — `l` is the store's lattice member; `e` is
+  // dedup_search's by-value copy (interior frames nest inside its lifetime).
+  // Outermost callers must pass lvalues for `e`.
+  static  recursive_generator<qtl::row> search_vertex(const lattice &l,path p,const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e){
     ++traversal_stats::vertices_visited;
     TRACE(std::cerr << __PRETTY_FUNCTION__ << " " << __LINE__ << '\n';)
       TRACE(std::cerr << "l.m=" << l.m << '\n';)
@@ -1913,7 +1925,11 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
     TRACE( std::cerr << __FUNCTION__ << " co_return;\n"; )
     co_return;
   }
-  static recursive_generator<qtl::row> dedup_search(const lattice &l, const path &p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e){
+  // C2a: `p` and `e` BY VALUE — this is the outermost coroutine entry point
+  // (lval::begin() constructs it with a `{}` temporary path); the frame must
+  // own its inputs. `l` stays by reference: the store's lattice member
+  // outlives every query generator. See search_vertex's comment.
+  static recursive_generator<qtl::row> dedup_search(const lattice &l, path p, qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> e){
     // F11 short-term: the lattice is a DAG (see CODEBASE_GUIDE.md), so the
     // same row can be reached via more than one path, making dedup
     // necessary for correctness -- but a std::set<qtl::row> holds a full
