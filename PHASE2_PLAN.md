@@ -407,6 +407,118 @@ satisfies() uses a default path).
    test block will restructure the shared store; the model comparison
    remains the oracle.
 
+#### C2b step 2 findings / DONE (2026-07-04)
+
+Implemented in two commits, per the plan's incremental instructions:
+
+**C2b.2a** (`search_leaf` receives `(l, p, e)`, samples pass/fail, no split
+call): `search_leaf`'s signature changed from `(const rows&, const optexpr&)`
+to `(const lattice&, path, const optexpr&)` — it now fetches its own vertex
+via `(*(l.m))[p]` (mirroring `search_vertex`'s lookup) instead of receiving
+`rows` from the caller; `path p` is by value, matching C2a's own
+reference-to-temporary-coroutine-param rule (defensive — `p` here is always
+a caller-local, not provably a temporary, but consistency with
+search_vertex/dedup_search was judged worth the one extra `path` copy).
+Accumulates `sample<row> pass, fail` per row, exactly mirroring the old
+engine's bookkeeping, but does not call anything with them yet. Confirmed
+byte-identical stdout through §43 and unchanged `make check`/`make tests`
+before committing.
+
+**C2b.2b** (`split_leaf` + trigger + §44): added `store::split_leaf(const
+lattice &l, const path &p, const optexpr &e, const sample<row> &pass, const
+sample<row> &fail)` (store.h, right after `split(ki,i,b)`) and call it from
+`search_leaf` once its row loop completes. Two deliberate deviations from
+the plan's literal spec, both load-bearing, both explained inline at the
+call sites:
+- **Signature takes `const lattice&`, not `lattice&`.** Traced why:
+  `lattice::m` is a raw `base_t*` (not a smart pointer) and every `lattice`
+  instance's constructor points its own `m` at `store::root`'s own inherited
+  `std::map` subobject (`m=&root;`, self-referential at `root`'s own static
+  init) — so `l.m` is mutable through `(*(l.m))[...]` regardless of `l`'s
+  own constness (pointer-through-const doesn't propagate to the pointee).
+  Kept `const&` for consistency with search_vertex/search_leaf's existing
+  convention; all actual mutation goes through `root[...]` directly anyway
+  (matching split(ki,i,b)'s own pattern of writing to `root`, not to `ki`).
+- **The `ki.stack()`-based "confluence" merge special case (split(ki,i,b)
+  :1382-1434) is NOT ported.** Traced in detail (see the inline comment
+  above `split_leaf`): that branch only fires when the leaf's parent vertex
+  already has a division on the *same* column, and needs the parent's path
+  (`ki.stack().back().path()`) to fold the new boundary into the existing
+  multi-boundary vertex instead of creating a new one-boundary vertex nested
+  one level deeper. A flat `path` can't reconstruct the parent's path (a
+  path stores current per-column bounds, not reach-history). Omitting it is
+  a tree-*shape* difference only, not a correctness gap: `search_vertex`
+  recurses through interior vertices regardless of depth, so both shapes
+  visit the same rows. Also confirmed the `#ifndef NOELIDECOLUMN`
+  column-elision code inside that same block (and the one further down) is
+  dead under this build (`NOELIDECOLUMN` is `#define`d near the top of
+  store.h) — so the *only* thing being skipped, under the flags this repo
+  actually builds with, is the shape optimization, never a correctness path.
+  The `ki.stack().size()` path-adjustment (:1352-1359) genuinely does
+  collapse as the plan anticipated: `p` is already the leaf's full path, and
+  even in the ki-based original that adjustment re-ANDs the same interval
+  into the same column (idempotent under `path::operator+=`'s intersect
+  semantics), so there was never anything to lose.
+
+**Bug found and fixed en route (STOP-rule-adjacent, but resolved within "one
+focused fix")**: enabling the trigger immediately crashed the SQL test block
+(`std::length_error`-adjacent null-vertex dereference, `qtl::vertex::is_leaf`
+on a null `shared_ptr`) as soon as a split landed on a non-zero column
+(the SQL test's first split was on column 1). Root cause: `qtl::choose(const
+std::vector<splits>&)` (lattice.h ~169) is a stub hardcoded to `return 0;`.
+Both `split(ki,i,b)` and `split_leaf` size a new interior vertex's `divs()`
+vector to `i+1` and populate only index `i`; `choose` returning `0`
+unconditionally picks an empty (`i>0`) or the-actual (`i==0`) dimension.
+Iterating an empty `splits` is itself broken (its `iterator::operator!=`
+compares `first` flags before the underlying `std::set` iterators, so
+`begin()!=end()` even when the set is empty), so the traversal descended
+into a bogus interval, computed a `path` no vertex was ever created for, and
+`(*(l.m))[p]` default-inserted a null `shared_ptr<vertex>`. This is a
+pre-existing stub unrelated to `split_leaf`'s own logic — not a "splitter
+redesign" — so fixed narrowly: `choose` now returns the first dimension with
+a non-empty `splits` (falls back to 0, matching the old stub, if none are
+populated — not currently reachable since an interior vertex always has
+exactly one populated dimension under the current single-boundary
+construction). This was the one bug that surfaced; it resolved cleanly, so
+no STOP was needed.
+
+**Validation**:
+- `make store.test.out`, `make check` (9/9), `make tests`, `make all`: all
+  green. Full suite stdout byte-identical through §43 both before/after
+  C2b.2a and before/after C2b.2b (diffed directly).
+- §44 added (1,110-key single-column store, same dataset as C1's
+  investigation): two identical `col < "e"` queries against `dpl.s`
+  directly. Oracle is containment-style (mirrors §39b), NOT set-equality,
+  because `root[]` is shared across every `qtl::test` in the binary and by
+  §44's position (after §37-§43) the store already contains other blocks'
+  rows that also legitimately satisfy `col0 < "e"` (e.g. `"apple"`, `"A0"`)
+  — confirmed by first observing a spurious "set != " failure with a naive
+  key-list-only oracle and switching to (1) none of *our* keys may be
+  missing, (2) every returned row must independently satisfy the predicate
+  via the same `admits()`-based oracle §41 uses.
+  - Counters observed: pass 1 (pre-existing structure from earlier
+    §-blocks' own splits, since §37/§38/§39b/§41 all query column 0 too):
+    `vertices_visited=9, vertices_pruned=0, leaf_rows_evaluated=1299,
+    rows_yielded=599` — triggers `split_leaf` at the end of this pass.
+    Pass 2 (same query, after the trigger fired): `vertices_visited=10,
+    vertices_pruned=1, leaf_rows_evaluated=599, rows_yielded=599` — one more
+    vertex visited (the new interior node), one child correctly pruned, half
+    as many leaf rows evaluated. Both passes' *filtered* results agree
+    (471 unique rows both times) and pass the containment oracle.
+    `vertices_visited>1` and `vertices_pruned>0` both hold on pass 2, per
+    the plan's required assertion.
+- ASAN (`make store.asan.test.out`, run `< /dev/null`): `284 byte(s) leaked
+  in 7 allocation(s)` — built and diffed against an ASAN run of the
+  pre-C2b.2b tree (same commit set minus this change): identical leak count,
+  same 7 allocation sites (dyld/objc static init + one `lex::number::sem`
+  `snprintf` scratch buffer pair, all pre-existing per prior batches' notes)
+  — zero new leaks or UAF introduced by the trigger.
+- `-DDEBUG` build (TRACE compiled in): builds and runs clean to the same
+  §44 result.
+
+**Commits**: C2b.2a and C2b.2b (see repo log; hashes recorded by the
+supervisor after review).
+
 #### C2c (original C2, now mostly formalization). Wire MATCH (and comparisons if broken) into interval pruning
 Design intent (adjust to C1 findings): requirements/hints construction walks
 OP_TABLE capability declarations instead of a hard-coded comparison list. Add
@@ -601,5 +713,26 @@ the set) is a separate decision after fuzz soak — not in this batch.**
   functab entries now {fn, pure}: PRINT impure, ABS/NUMERIC_TO_STRING pure,
   plus test-only COUNT_CALLS. Xfunc no longer caches. F10c nfa cache
   untouched (optional memo migration noted as follow-up).
-- Batch C: pending (C1 report gate)
+- Batch C: in progress
+  - C1: DONE (findings above; counters committed, no behavior change).
+  - C2a: DONE — coroutine params taking `const path&` bound to
+    `lval::begin()`'s temporary switched to by-value (`search_vertex`,
+    `dedup_search`, `search_leaf`); C1's hand-built-vertex reproducer no
+    longer crashes.
+  - C2b: DONE (both steps).
+    - Step 1: re-enabled the `partcount(...)`/`split(ki,i,b)` commit call
+      (store.h ~1310) — no-behavior-change commit, since nothing in the
+      coroutine engine called `split(const lattice::iterator&)` yet.
+    - Step 2: DONE (findings above) — `search_leaf(l,p,e)` samples
+      pass/fail (C2b.2a); decoupled `split_leaf(...)` + trigger + §44
+      (C2b.2b), plus a one-line fix to `qtl::choose()` (lattice.h, was a
+      hardcoded `return 0` stub) that surfaced immediately when a split
+      landed on a non-zero column. Full suite green, byte-identical through
+      §43, §44 passes with `vertices_visited>1`/`vertices_pruned>0` after
+      the trigger fires, ASAN shows only the pre-existing 284-byte/7-alloc
+      residual (no new leaks/UAF). Splitting is now real and reachable from
+      queries for the first time in the coroutine engine.
+  - C2c: pending (STOP gate — wire MATCH/comparisons into OP_TABLE-driven
+    `admits()` capability wiring; awaiting supervisor review of C2b first).
+  - C3: pending.
 - Batch D: pending (report gate)

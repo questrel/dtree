@@ -1288,6 +1288,14 @@ public:
     return ret;
   }
 
+  // Phase2 C2b.2b: split(ki) / split(ki, i, b) below are kept intact as the
+  // upstream-reference (non-coroutine) implementation -- they are still the
+  // path used by the insert-time `lattice::iterator` (lval=true bypasses
+  // their trigger; see PHASE2_PLAN.md C1 findings). The coroutine query
+  // engine (search_leaf) now calls the decoupled `split_leaf(...)` below
+  // instead, which takes (lattice&, path, optexpr, pass, fail) in place of a
+  // `lattice::iterator`. See split_leaf's own comment (after split(ki,i,b))
+  // for exactly what carries over and what's simplified.
   static void split(const lattice::iterator &ki){
    TRACE(std::cerr << __PRETTY_FUNCTION__ << '\n';);
 
@@ -1463,6 +1471,85 @@ public:
     NOTRACE(std::cerr << "["<< p << "]" << '\n';)
     NOTRACE(std::cerr << "root="<< root << '\n';)
 }
+
+  // Phase2 C2b.2b: decoupled split entry point for the coroutine query
+  // engine -- a refactor of split(ki)/split(ki,i,b) above that takes what
+  // search_leaf has (lattice&, path, optexpr, pass/fail samples) instead of
+  // a lattice::iterator. Called once, after a leaf's row loop completes
+  // (mirrors upstream operator++'s "on leaf exhaustion" trigger,
+  // upstream:2185-2189), so it never mutates the lattice mid-row-iteration.
+  //
+  // What's carried over from split(ki)/split(ki,i,b): the threshold check,
+  // the hints()-driven column/boundary search via partcount, and the
+  // row-partition + two-child-vertex + single-boundary-parent-vertex
+  // construction (store.h ~1360-1366, ~1456-1462 above).
+  //
+  // What's simplified, and why it's still correct:
+  //  - `p` IS the leaf's full path already: search_vertex only calls
+  //    search_leaf once it has descended to a genuine leaf, building `p` by
+  //    `p + segment(d,s)` at every level. split(ki,i,b)'s
+  //    "if(ki.stack().size()){ p += *ki.stack().it(); }" (:1352-1359 above)
+  //    existed to handle the OLD engine's `ki.path()` potentially lagging
+  //    behind by one level mid-iteration -- but even there it re-ANDs the
+  //    SAME interval into the SAME column (path::operator+= intersects), an
+  //    idempotent no-op. There is nothing to collapse here beyond simply not
+  //    needing the adjustment.
+  //  - split(ki,i,b)'s "confluence" merge special case (:1382-1434 above,
+  //    reachable only when the leaf's PARENT vertex already carries a
+  //    division on the SAME column) needs `ki.stack().back().path()` -- the
+  //    parent's path -- which a flat `path` value can't reconstruct (a path
+  //    stores current per-column bounds, not a history of how they were
+  //    reached). Omitting it is NOT a correctness gap: it only changes
+  //    whether a new boundary is folded into an existing multi-boundary
+  //    interior vertex at the parent, or becomes a new one-boundary interior
+  //    vertex nested one level deeper at `p`. search_vertex's traversal
+  //    recurses through interior vertices regardless of depth (choose(divs())
+  //    picks a column, then recurses per segment), so either shape yields the
+  //    same reachable rows -- this is a tree-shape/performance difference,
+  //    not a semantic one. This is the one deliberate simplification vs. the
+  //    ki-based originals.
+  //  - The `#ifndef NOELIDECOLUMN` column-elision blocks in split(ki,i,b) are
+  //    dead code under this build (NOELIDECOLUMN is #defined near the top of
+  //    this file) and are simply omitted here, matching the originals'
+  //    actual (as-built) behavior.
+  //
+  // Re-entrancy: `l.m` is a raw pointer into the single shared backing map
+  // (every `lattice` instance's `m` points at `store::root`'s own inherited
+  // std::map -- see `lattice::lattice(std::string)` above, `m=&root;`), so
+  // mutating via `root[...]` here is visible to every lattice reference.
+  // Safe because (a) we only run after this leaf's OWN row loop is done, so
+  // no in-flight use of `r`/`i` in *this* frame survives the mutation, and
+  // (b) any other in-flight frame that already fetched the old vertex holds
+  // its own shared_ptr<vertex> (log() returns rows BY VALUE, decoupled from
+  // the map entry), so replacing `root[p]` doesn't invalidate it; frames that
+  // look the path up fresh afterward simply see the new interior structure
+  // (and, since a split only partitions the leaf's own rows into two
+  // disjoint children, they see the same total rows either way).
+  static void split_leaf(const lattice &l, const path &p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, const sample<row> &pass, const sample<row> &fail){
+    TRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << p << ")\n"; )
+    constexpr int threshhold = 2; // mirrors split(ki)'s threshhold, store.h ~1294 above
+    if( fail.size() <= threshhold ){ return; }
+    if( !e.has_value() ){ return; }
+    auto hints = e.value().hints();
+    for( auto [i, x] : hints ){
+      if( i<(int)p.size() && p[i].is_point() ){ continue; } // already pinned by an ancestor split
+      if( auto b = partcount(i, pass, fail, x); std::get<0>(b) > 0 ){
+        auto bnd = std::get<1>(b);
+        auto v   = (*(l.m))[p];
+        auto r   = v->log();
+        auto rp  = std::partition(r.begin(), r.end(), [bnd, i](const row &rw){ return rw.size()<=i || rw[i] < bnd; });
+        auto r0  = rows(r.begin(), rp);
+        auto r1  = rows(rp, r.end());
+        root[p + segment(i, interval({}, bnd))] = std::make_shared<vertex>(r0);
+        root[p + segment(i, interval(bnd, {}))] = std::make_shared<vertex>(r1);
+        auto nv = std::vector<splits>(i + 1);
+        nv[i]   = { {}, { bnd } };
+        TRACE( std::cerr << "split_leaf: root[" << p << "] -> interior on column " << i << " at boundary " << bnd << "\n"; )
+        root[p] = std::make_shared<vertex>(nv);
+        return;
+      }
+    }
+  }
 
    static void dumpsharedmap(){
      auto m=root.m;
@@ -1989,6 +2076,11 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
 	  TRACE(std::cerr << "fail(" << i << ")" << '\n';)
         }
       }
+      // Phase2 C2b.2b: on leaf exhaustion, teach the store where to split
+      // (mirrors upstream operator++'s trigger, upstream:2185-2189) -- fires
+      // once per full leaf traversal here (the coroutine iterates a leaf to
+      // completion in one call, unlike the old engine's per-++ resumption).
+      split_leaf(l, p, e, pass, fail);
     TRACE( std::cerr << __FUNCTION__ << " co_return;\n"; )
       co_return;
   }
@@ -3174,6 +3266,88 @@ using namespace lex::literals;
       assert( row_calls == 3 );
 
       std::cerr << "§43 B1 constant_subtree memo test PASSED\n";
+    }
+
+    // §44 C2b.2b: adaptive split trigger + interior pruning, end-to-end, on
+    // a fresh 1,110-key single-column store (10 letters a..j x {1,2,3}
+    // chars = 10+100+1000 -- the same dataset PHASE2_PLAN.md's C1
+    // investigation used). A first selective query (col < "e") exhausts the
+    // (initially single, flat) leaf and crosses split_leaf's fail threshold
+    // (>2 -- store.h ~1294/~1517 above), committing a real interior vertex;
+    // a second, identical query then actually walks that interior vertex and
+    // prunes the non-matching child. Query dpl.s directly (not through the
+    // qtl::test model-comparison wrapper -- the backing store is shared
+    // across qtl::test instances in this binary (root[] is a single static
+    // map -- see PHASE2_PLAN.md C2b step 2 risk note), so both the wrapper
+    // AND a naive "want == got" oracle over just our own 1,110 keys would
+    // wrongly flag earlier §-blocks' rows that also happen to satisfy
+    // col0 < "e" (e.g. "apple", "A0", ...) as spurious. Oracle instead
+    // mirrors §39b's tolerant, direction-split style: (1) none of *our*
+    // known-matching keys may be missing from the result (unambiguous by
+    // direct string comparison); (2) every row actually returned must
+    // itself genuinely satisfy the predicate (checked via the same
+    // admits()-based per-row oracle §41 uses) -- true regardless of which
+    // §-block a row came from.
+    {
+      qtl::test dpl;
+      std::vector<std::string> keys44;
+      for(char a='a';a<='j';++a){
+        keys44.push_back(std::string{a});
+        for(char b='a';b<='j';++b){
+          keys44.push_back(std::string{a,b});
+          for(char c='a';c<='j';++c){
+            keys44.push_back(std::string{a,b,c});
+          }
+        }
+      }
+      assert(keys44.size() == 1110);
+      for( const auto &k : keys44 ){
+        dpl[qtl::row()] = qtl::row{lex::string(k)};
+      }
+      auto pred44 = qtl::expr(qtl::op::less, {
+        qtl::expr(qtl::op::column, std::string("0")),
+        qtl::expr(qtl::op::lit, std::string("e"))
+      });
+      auto adm44 = [](const qtl::expr &e, const qtl::row &r){
+        std::vector<qtl::interval> ivv;
+        for( const auto &c : r ){ ivv.push_back(qtl::interval(c)); }
+        return qtl::optexpr<qtl::interval,qtl::intvec<lex::scalar>>(e)
+                 .admits(qtl::intvec<lex::scalar>(ivv));
+      };
+      int f44_failures = 0;
+      auto check44 = [&](const std::set<qtl::row> &got, const char *pass){
+        for( const auto &k : keys44 ){        // no matching key of OURS may be missing
+          if( k < "e" && !got.count(qtl::row{lex::string(k)}) ){
+            ++f44_failures;
+            std::cerr << "§44 store missing (" << pass << "): " << k << "\n";
+          }
+        }
+        for( const auto &r : got ){            // every returned row must genuinely match
+          if( adm44(pred44, r) != qtl::kleen::T ){
+            ++f44_failures;
+            std::cerr << "§44 store spurious (" << pass << "): " << r << "\n";
+          }
+        }
+      };
+
+      qtl::traversal_stats::reset();
+      std::set<qtl::row> got44a;
+      for( auto r : dpl.s[pred44] ){ got44a.insert(r); } // triggers split_leaf on leaf exhaustion
+      std::cerr << "§44 traversal_stats (pass 1, pre-split): ";
+      qtl::traversal_stats::print(std::cerr);
+      check44(got44a, "pass 1");
+
+      qtl::traversal_stats::reset();
+      std::set<qtl::row> got44b;
+      for( auto r : dpl.s[pred44] ){ got44b.insert(r); } // now walks the split structure
+      std::cerr << "§44 traversal_stats (pass 2, post-split): ";
+      qtl::traversal_stats::print(std::cerr);
+      check44(got44b, "pass 2");
+
+      assert(f44_failures == 0);
+      assert(qtl::traversal_stats::vertices_visited > 1);
+      assert(qtl::traversal_stats::vertices_pruned > 0);
+      std::cerr << "§44 C2b adaptive split trigger test PASSED (" << got44b.size() << " rows)\n";
     }
 
     exit(0);

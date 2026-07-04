@@ -166,7 +166,24 @@ inline std::ostream &operator<<(std::ostream &os, const splits &o){
   return os;
 }
 
+// Phase2 C2b.2b: was a hardcoded `return 0;` stub. That was harmless while
+// no split ever committed (F10d/C1 finding: split(ki,i,b)'s commit call was
+// disabled since 30911f3), and happens to still work for single-column
+// stores (column 0 is the only populated dimension), but breaks as soon as a
+// split lands on any column other than 0: an interior vertex's divs() vector
+// is sized `i+1` with only index `i` populated (store.h split(ki,i,b) and
+// split_leaf both do this -- see store.h ~1459-1460, ~1548-1549), so
+// divs()[0] for i>0 is a default-constructed (empty) `splits`, and
+// iterating an empty `splits` is itself broken (splits::iterator's
+// operator!= compares `first` flags first, so begin()!=end() even when the
+// underlying std::set is empty -- see splits::begin()/end() above -- yielding
+// a bogus interval and eventually incrementing a std::set end() iterator).
+// Fixed to pick the first actually-populated dimension; with the current
+// (single-boundary-per-split) construction there is always at most one.
 inline int choose(const std::vector<splits> &s){
+  for(std::size_t i=0;i<s.size();++i){
+    if( !s[i].empty() ){ return (int)i; }
+  }
   return 0;
 }
 
