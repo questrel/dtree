@@ -337,7 +337,38 @@ exactly match the un-split baseline — no rows lost.
    once any split on it exists) but should be checked once C2 makes
    multi-column interior pruning real.
 
-### C2. Wire MATCH (and comparisons if broken) into interval pruning
+### C2 — REVISED after C1 findings (supervisor, 2026-07-03)
+C1 established: (i) the store NEVER splits — commit 30911f3 (the C++20
+coroutine migration) commented out the committing `split(ki, i, ...)` call
+("remove broken partcount()"); partcount/partcount0 were later restored to
+HEAD (store.h:1198/1233) but the call site (~1310) is still commented, so
+every store is a single leaf and NO predicate of any kind gets interior
+pruning; (ii) a latent coroutine bug — dedup_search/search_vertex take
+`const path&` bound to a temporary by lval::begin(), dangling once the
+generator suspends — crashes the first real multi-vertex traversal;
+(iii) the admits() machinery itself prunes CORRECTLY for both comparisons
+and MATCH once a vertex exists (hand-built vertex test). Therefore:
+
+#### C2a. Fix the dangling path parameter (small, do first)
+Change dedup_search/search_vertex/search_leaf (and any other coroutine
+taking `const path&`-style refs bound to temporaries at lval::begin()) to
+take `path` BY VALUE (coroutine params are copied into the frame; reference
+params are the classic C++20 coroutine trap). Audit all recursive_generator
+signatures in store.h for the same trap.
+**Verify**: full suite; C1's hand-built-vertex reproducer (findings block)
+no longer crashes.
+
+#### C2b. Re-enable the splitter (STOP gate)
+Uncomment the `partcount(...)`/`split(ki, i, ...)` block (store.h ~1310).
+Then validate hard: full suite (paragraphs 37-43), `make check`, `make tests`
+fuzz replay, and the store-vs-oracle equality checks in 39b/41 — the model
+comparison is the oracle for split correctness. Report counters before/after
+(vertices_visited/pruned on the 1,110-key store, comparison and MATCH
+predicates; add a §44 test asserting pruned>0 for a selective predicate).
+If re-enabling surfaces bugs beyond one focused fix attempt: STOP, revert
+the uncomment, write findings inline, report. Do NOT redesign the splitter.
+
+#### C2c (original C2, now mostly formalization). Wire MATCH (and comparisons if broken) into interval pruning
 Design intent (adjust to C1 findings): requirements/hints construction walks
 OP_TABLE capability declarations instead of a hard-coded comparison list. Add
 the capability column (`prunes`/`transparent`/`opaque`) to OP_TABLE rows:
