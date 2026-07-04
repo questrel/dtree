@@ -1899,7 +1899,7 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
       TRACE(std::cerr << "!=" << !v << '\n';)
       //    if( !v ){ co_return; };
     if( v->is_leaf() ){
-      co_yield search_leaf(v->log(),e);
+      co_yield search_leaf(l,p,e);
     }else{
       TRACE(std::cerr <<  qtl::type_name<decltype(*v)>() << "\n"; )
       TRACE(std::cerr <<  qtl::type_name<decltype(v->divs())>() << "\n"; )
@@ -1955,17 +1955,37 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
     }
     TRACE( traversal_stats::print(std::cerr); )
   }
-  static recursive_generator<qtl::row> search_leaf(const rows &r, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e){
-    TRACE(std::cerr << __PRETTY_FUNCTION__ << "(" << r << "," /* << e->stringify() */ << ") " << __LINE__ << '\n'; )
+  // Phase2 C2b.2a: search_leaf now takes (lattice&, path, optexpr) instead of
+  // (rows, optexpr) -- it looks the vertex up itself via (l, p), matching
+  // search_vertex's own lookup pattern. This is prerequisite plumbing for the
+  // decoupled split_leaf entry point (C2b.2b), which needs the same (l, p) to
+  // mutate the lattice. This step also accumulates upstream-style pass/fail
+  // samples (mirrors the non-coroutine engine's lattice::iterator::pass/fail
+  // bookkeeping -- store.h ~908 above; upstream:2160-2168's operator++ does
+  // the same accumulation) but does NOT call split yet (that's C2b.2b) --
+  // NO BEHAVIOR CHANGE in this step.
+  // NOTE: `(path(),i)` below -- an EMPTY path, not `p` -- is deliberate and
+  // UNCHANGED from before: this is the per-ROW precision check, which must
+  // use the row's own point values. Substituting `p` here would replace the
+  // row's actual value with the leaf's (coarser) admitted interval and could
+  // wrongly admit rows that merely share the leaf's interval but differ in
+  // value -- see PHASE2_PLAN.md C2b step 2 notes.
+  static recursive_generator<qtl::row> search_leaf(const lattice &l, path p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e){
+    TRACE(std::cerr << __PRETTY_FUNCTION__ << "(" << p << ") " << __LINE__ << '\n'; )
+      auto v = (*(l.m))[p];
+      auto r = v->log();
+      sample<row> pass, fail;
       for( auto i:r ){
 	TRACE(std::cerr << "i = " << i << "\n"; );
 	//	TRACE(std::cerr << "path(),i) = " << (path(),i) << "\n"; );
 	++traversal_stats::leaf_rows_evaluated;
 	if( (path(),i).satisfies(e) == kleen::T ){
 	  ++traversal_stats::rows_yielded;
+	  pass.push_back(i);
 	  TRACE( std::cerr<< "co_yield i\n"; )
 	  co_yield i;
 	}else{
+	  fail.push_back(i);
 	  TRACE(std::cerr << "fail(" << i << ")" << '\n';)
         }
       }
