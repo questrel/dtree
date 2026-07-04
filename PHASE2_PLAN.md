@@ -368,6 +368,45 @@ predicates; add a §44 test asserting pruned>0 for a selective predicate).
 If re-enabling surfaces bugs beyond one focused fix attempt: STOP, revert
 the uncomment, write findings inline, report. Do NOT redesign the splitter.
 
+#### C2b findings (supervisor, 2026-07-03 late)
+Step 1 DONE: the committing block is uncommented and compiles; full suite +
+make check green — but this is (deliberately) a no-behavior-change commit,
+because the deeper finding is that `split(const lattice::iterator&)` has NO
+CALLERS in the coroutine engine. Upstream's adaptive scheme fired from the
+OLD (non-coroutine) `lattice::iterator::operator++` (upstream:2186-2189):
+accumulate per-leaf `pass`/`fail` row samples as the predicate tests each
+row, and call `split(*this)` when the leaf is exhausted — queries teach the
+store where to split. The coroutine rewrite (dedup_search/search_vertex/
+search_leaf) never carried over the sampling or the trigger; search_leaf
+does not even receive the path or lattice (C1's finding (b) — its
+satisfies() uses a default path).
+
+#### C2b step 2 — port the adaptive trigger (design; next work item)
+1. search_leaf(l, p, e): add lattice+path params (internal signature change;
+   callers are search_vertex only). Accumulate `sample<row> pass, fail`
+   as rows are tested (mirror upstream operator++'s bookkeeping).
+2. After the leaf loop: if fail.size() > threshold, invoke a DECOUPLED split
+   entry `split_leaf(lattice &l, const path &p, const optexpr &e,
+   const sample<row> &pass, const sample<row> &fail)` — a refactor of
+   split(ki)/split(ki,i,b) that takes what the coroutine has instead of a
+   lattice::iterator. The ki.stack() adjustments in split(ki,i,b)
+   (:1352-1359, :1382+) handle mid-iteration stack state; from the coroutine
+   path `p` IS the leaf's full path, so those should collapse — verify
+   against the split body's use of ki (ki.path(), ki.v(), ki.req(),
+   root[...] static map, NOELIDECOLUMN branch, confluence).
+3. Hints: from e.value().hints() + p's point prefix (mirror the hint
+   injection at :1300-1313).
+4. Re-entrancy: split only after the leaf's row loop completes; in-flight
+   frames hold shared_ptr<vertex> so the old structure stays valid for the
+   running query; new map entries serve subsequent queries. Verify with
+   ASAN + the model comparison + fuzz replay; add §44 asserting
+   vertices_visited>1 and vertices_pruned>0 after a query workload that
+   crosses the fail threshold on the 1,110-key store.
+5. Risk note: root[] is a static map shared across store instances in the
+   test binary (the known shared-backing-store phenomenon) — splits from one
+   test block will restructure the shared store; the model comparison
+   remains the oracle.
+
 #### C2c (original C2, now mostly formalization). Wire MATCH (and comparisons if broken) into interval pruning
 Design intent (adjust to C1 findings): requirements/hints construction walks
 OP_TABLE capability declarations instead of a hard-coded comparison list. Add

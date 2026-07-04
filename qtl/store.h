@@ -1324,10 +1324,16 @@ public:
       if( i<ki.path().size() && ki.path()[i].is_point() ){ continue; }
       NOTRACE( choosesplit( i%ki.path(),ki,x); )
       NOTRACE( partcount0(i%ki.path(), ki.pass, ki.fail, x) );
-// //      if( auto b = partcount(i%ki.path(), ki.pass, ki.fail, x); std::get<0>(b)>0 ){
-//         split(ki, i, std::get<1>(b));
-//         return;
-//      }
+      // C2b: re-enabled — disabled since 30911f3 ("remove broken
+      // partcount()", C++20 migration); partcount was later restored but
+      // this committing call stayed commented, leaving every store a single
+      // leaf (no interior vertices, no pruning; see PHASE2_PLAN.md C1
+      // findings). Correctness oracle: qtl::test model comparison + fuzz
+      // replay + §39b/§41 store-vs-oracle checks.
+      if( auto b = partcount(i%ki.path(), ki.pass, ki.fail, x); std::get<0>(b)>0 ){
+        split(ki, i, std::get<1>(b));
+        return;
+     }
     }
   }
   
