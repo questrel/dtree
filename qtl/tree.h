@@ -12,6 +12,15 @@
 #include "operators.h"
 #include "../re_and/re_interval.h"
 namespace qtl{
+  // PHASE2 B1 §43 test hook: counts invocations of the "COUNT_CALLS" functab
+  // entry (registered below, alongside ABS/NUMERIC_TO_STRING/PRINT). Lives
+  // at namespace scope, not as a template-class static, so store.h's test
+  // section can read/reset it without naming operation<V,V1>'s template
+  // arguments. functab is `static const` (a compile-time table), so a
+  // test-only entry has to be baked into the header rather than registered
+  // at runtime from the test block -- harmless in production, it is just
+  // one more unused function name unless a test calls it by name.
+  inline unsigned long count_calls_counter = 0;
   enum class op{
 #define X(n,a,o,f,p) n,
     OP_TABLE
@@ -163,6 +172,58 @@ class vec{
      }
 #endif
 
+    // PHASE2 B1 (ARCH §7 / DESIGN_NOTES §35): the "static analysis pass"
+    // that decides which nodes are safe to memoize via C::memo. A node is
+    // constant iff it and every descendant contain no op::column, no
+    // unresolved op::name, and no op::function call to an impure (or
+    // unknown) function -- see operation::eval()'s use of C::constant_subtree
+    // and the Xfunc/functab `pure` flag above.
+    //
+    // Written here (generic tree<C>, not optree) because it needs direct
+    // access to `branches`, which only tree<C> has -- but the switch below
+    // is unavoidably domain-specific (op::column/op::name/op::function,
+    // C::functab); tree<C> is, in practice, only ever instantiated with
+    // C=operation<V,V1> (see CODEBASE_GUIDE.md's "awkward partition" note),
+    // so this mirrors the existing precedent (optree::bind/hints are
+    // equally domain-specific) rather than introducing a new one.
+    //
+    // Called lazily from optree::eval() (once per top-level eval() entry
+    // point) rather than plumbed through bind()/every ctor: not every tree
+    // reaches eval() via bind() first (e.g. store.h's §38b constructs and
+    // evaluates a bare qtl::expr directly), and computing it here needs no
+    // new call sites elsewhere. Idempotent per node (guarded by
+    // constant_subtree already having a value) and safe against
+    // tree<C>::recurse()'s copy-by-value branch iteration (see `recurse`
+    // above: since this runs *before* recurse() copies `branches` out, it
+    // mutates the flag on the real, persisted branch objects, and later
+    // copies simply carry the already-computed bool along like any other
+    // field). One accepted conservative case: an unresolved op::name is
+    // judged non-constant "at the moment this runs" and that judgment is
+    // then permanent for this node object -- it only forgoes memoizing
+    // op::name nodes, never a correctness risk (see operation::eval()'s
+    // `memoizable` check, which requires both constant_subtree and memo).
+    bool compute_constant_subtree()const{
+      if( this->constant_subtree.has_value() ){ return *this->constant_subtree; }
+      bool c=true;
+      for( auto const &b:this->branches ){
+        c = b.compute_constant_subtree() && c;
+      }
+      switch( this->o ){
+      case qtl::op::column:{ c=false; };break;
+      case qtl::op::name:{ c = c && this->cachevalue.has_value(); };break;
+      case qtl::op::function:{
+        bool pure=false;
+        if( this->identifier ){
+          if( auto p=C::functab.find(*this->identifier); p!=C::functab.end() ){ pure=p->second.pure; }
+        }
+        c = c && pure;
+      };break;
+      default:{ };break;
+      }
+      this->constant_subtree=c;
+      return c;
+    }
+
 #if 1
  tree(const tree&t):branches(t.branches),C((C)t){
       NOTRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << t << ")" << '\n'; )
@@ -203,7 +264,26 @@ class operation{
   public:
   using operand_t=V;
   enum op o=(enum op)-1;
+    // ARCH §7 / PHASE2 B1: `cachevalue` keeps its historical name and role --
+    // it is the *binding* slot (op::lit ctor value, identifier/symbol
+    // resolution written by the Xname/Xlit dispatch macros, hints()'s read
+    // of a literal operand). Renaming it was considered (per the plan) but
+    // it is read/written at 50+ sites across tree.h/expr.h/store.h/path.h;
+    // over the >25-site threshold the plan sets for a mechanical rename, so
+    // per the plan's fallback rule the name stays and only new slots are
+    // added below: `memo` is the *evaluation-result* cache (distinct role),
+    // gated by `constant_subtree` instead of the old ad hoc
+    // `!cachevalue || !v.empty()` guard -- see operation::eval() and
+    // optree::compute_constant_subtree().
     std::optional<operand_t> mutable cachevalue;
+    std::optional<operand_t> mutable memo;
+    // Tri-state: nullopt = not yet analyzed. Computed once per node by
+    // optree::compute_constant_subtree() (walked from optree::eval()) and
+    // then stable for the lifetime of this node object -- see that method
+    // for why "unresolved op::name -> not constant, permanently" is a safe
+    // (merely conservative) approximation given the tree's copy-on-recurse
+    // semantics.
+    std::optional<bool> mutable constant_subtree;
     std::optional<std::string> identifier;
     using symbol_table=std::map<std::string,operand_t>;
     std::optional<symbol_table> sym;
@@ -267,7 +347,17 @@ class operation{
 
   template<typename... S_>
   operand_t eval(const std::vector<operand_t> &v,const S_&... s_)const{
-	if( !cachevalue || !v.empty() ){
+        // PHASE2 B1 (ARCH §7 / DESIGN_NOTES §35): memoization is gated by
+        // the structural `constant_subtree` flag, not the old ad hoc
+        // `!cachevalue || !v.empty()` guard (F3's bug lived exactly in this
+        // guard being narrowed to `!cachevalue` while Xfunc kept writing
+        // unconditionally). `constant_subtree` is set by
+        // optree::compute_constant_subtree() before recurse() reaches this
+        // node; if it's still unset (nullopt) here -- e.g. operation::eval()
+        // reached directly without going through optree::eval() -- treat as
+        // "not proven constant" and never memoize, the safe default.
+        const bool memoizable = constant_subtree && *constant_subtree;
+	if( !(memoizable && memo) ){
 	  if( o == op::greater ){
            NOTRACE( std::cout << __PRETTY_FUNCTION__ << '\n'; )
            NOTRACE( std::cout << "optable.at(" << (int)o << ").eval)(" << *this << "," << v << ",s_...)" << 'n'; )
@@ -276,14 +366,14 @@ class operation{
 	     return t;
           }else{
 	    NOTRACE( std::cout << "=" << t << '\n'; )
-	    //cachevalue=t;
+	    if( memoizable ){ memo=t; }
 	    NOTRACE( std::cout << __LINE__ << '\n'; )
 	    return t;
           }
         }else{
           NOTRACE( std::cout << __PRETTY_FUNCTION__ << '\n'; )
-	  NOTRACE( std::cerr << "cachevalue=" << *cachevalue << '\n'; )
-          return *cachevalue;
+	  NOTRACE( std::cerr << "memo=" << *memo << '\n'; )
+          return *memo;
         }
   }
 
@@ -418,14 +508,24 @@ operand_t  make_interval(const operand_t &a, const operand_t &b){
                    return *t.cachevalue; \
  )
 
-inline static const std::map<std::string,std::function<operand_t(const std::vector<operand_t>&)>>functab={
-       {"ABS",[](const std::vector<operand_t> &v){
+    // PHASE2 B1 (ARCH §7): functab entries carry a `pure` flag alongside the
+    // callable -- `constant_subtree` (see optree::compute_constant_subtree)
+    // only lets a functab call memoize (fold into the "constant subtree"
+    // rule) when the function is pure. PRINT has an observable side effect
+    // (writes to qtl::cout) every call and must never be memoized away;
+    // ABS/NUMERIC_TO_STRING are ordinary pure computations.
+    struct functab_entry{
+      std::function<operand_t(const std::vector<operand_t>&)> fn;
+      bool pure;
+    };
+inline static const std::map<std::string,functab_entry>functab={
+       {"ABS",{[](const std::vector<operand_t> &v){
           if( v.size()==0 ){
 	    return operand_t();
           }
 	  return operand_t::abs(v[0]);
-	 }},
-       {"NUMERIC_TO_STRING",[](const std::vector<operand_t> &v){
+	 }, /*pure=*/true}},
+       {"NUMERIC_TO_STRING",{[](const std::vector<operand_t> &v){
           std::stringstream s;
 	  int i=0;
 	  for( auto x:v ){
@@ -443,8 +543,8 @@ inline static const std::map<std::string,std::function<operand_t(const std::vect
 	    }
 	  }
           return operand_t(std::string(s.str()));
-       }},
-       {"PRINT",[](const std::vector<operand_t> &v){
+       }, /*pure=*/true}},
+       {"PRINT",{[](const std::vector<operand_t> &v){
 	   int i=0;
 	   auto sep="";
 	   qtl::cout << "{ ";
@@ -455,23 +555,30 @@ inline static const std::map<std::string,std::function<operand_t(const std::vect
 	   }
 	   qtl::cout << "}\n";
 	   return kleen::T;
-	}},
+	}, /*pure=*/false}},
+       // PHASE2 B1 §43 test hook: pure (no observable side effect other than
+       // the counter, which is test-only instrumentation, not program state)
+       // -- so a nullary call, or a call whose args are themselves all
+       // constant, is a constant_subtree and memoizes; a call with a
+       // non-constant (e.g. column) arg does not. See store.h §43.
+       {"COUNT_CALLS",{[](const std::vector<operand_t> &v)->operand_t{
+          ++qtl::count_calls_counter;
+          return v.empty() ? operand_t(0) : v[0];
+       }, /*pure=*/true}},
 };
 
+// PHASE2 B1: Xfunc no longer does its own cachevalue-keyed caching (that
+// was F3's bug -- see operation::eval() above). Memoization for constant
+// (pure-function-of-constant-args) calls now happens once, uniformly, in
+// operation::eval() via `memo`/`constant_subtree`; Xfunc just looks up and
+// calls the function every time it is actually invoked.
 #define Xfunc(n,o) T(n,o,					      \
-		   if( !t.cachevalue || !v.empty() ){ \
                        if( auto p=functab.find(*t.identifier); p!=functab.end() ){ \
-			 if( v.empty() ){ \
-			   t.cachevalue = (p->second)(v);	\
-			 }else{ \
-			   return (p->second)(v); \
-			 } \
+			 return (p->second.fn)(v); \
                        }else{ \
                          std::cerr << "unknown function " << *t.identifier << "()\n";  \
 		         return V(nullptr); \
 		       } \
-                   } \
-                   return *t.cachevalue; \
  )
  
 #define Xpreop(n,o)  T(n,o, return o(operand_t)(v[0]); )
@@ -957,6 +1064,10 @@ class optree:public BASE_T{
  // }
  // template<typename V1=std::vector<V>>
  V eval(const typename OP::symbol_table &syms={},const V1 &cols={})const{
+   // PHASE2 B1: populate constant_subtree (this node + every descendant)
+   // before recurse() copies branches out for evaluation -- see
+   // tree<C>::compute_constant_subtree() for why this ordering matters.
+   this->compute_constant_subtree();
    return this->template recurse<V,const typename OP::symbol_table &,const V1 &>(&OP::eval,syms,cols);
  }
 #endif

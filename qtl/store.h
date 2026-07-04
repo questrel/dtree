@@ -3049,6 +3049,56 @@ using namespace lex::literals;
       std::cerr << "§42b WARN macro unit test PASSED\n";
     }
 
+    // §43 B1: `constant_subtree`-gated memo (tree.h operation::eval()) vs.
+    // the old F3 guard, which only ever memoized a *nullary* functab call
+    // (`!v.empty()` always bypassed the cache for any function with
+    // arguments, constant or not). COUNT_CALLS (tree.h functab, pure=true)
+    // increments qtl::count_calls_counter on every real invocation; wrap it
+    // around a constant literal-only subexpression vs. a column-dependent
+    // one and evaluate the *same* expr node repeatedly (mirroring §38b's
+    // "same mutable slot reused across rows" pattern).
+    {
+      // COUNT_CALLS(1+1): the arg subtree is lit+lit -- no column, no
+      // unresolved name -- so the whole function-call node is a
+      // constant_subtree and should memoize: N repeated eval() calls on the
+      // same node must invoke the underlying lambda exactly once. Under the
+      // pre-B1 F3 guard this would NOT have memoized (v is non-empty: the
+      // function has one argument), so this specifically exercises the new
+      // structural rule, not just the old nullary case.
+      auto one_plus_one = qtl::expr(qtl::op::plus,
+        { qtl::expr(qtl::operation(qtl::op::lit,qtl::interval(1))),
+          qtl::expr(qtl::operation(qtl::op::lit,qtl::interval(1))) });
+      auto const_fexpr = qtl::expr(qtl::operation(qtl::op::function, std::string("COUNT_CALLS")),
+                                    { one_plus_one });
+      unsigned long before_const = qtl::count_calls_counter;
+      for( int i=0;i<3;++i ){
+        std::vector<qtl::interval> cols{ qtl::interval(i) }; // unused by this expr; varies to mimic per-row calls
+        const_fexpr.eval({}, qtl::intvec<lex::scalar>(cols));
+      }
+      unsigned long const_calls = qtl::count_calls_counter - before_const;
+      std::cerr << "§43 constant subexpr COUNT_CALLS(1+1): " << const_calls
+                << " call(s) across 3 evaluations\n";
+      assert( const_calls == 1 );
+
+      // COUNT_CALLS(column(0)): the arg is a column reference -- not
+      // constant -- so the function-call node is NOT a constant_subtree and
+      // must evaluate fresh every time (F3's original concern: a per-row
+      // function must not freeze).
+      auto row_fexpr = qtl::expr(qtl::operation(qtl::op::function, std::string("COUNT_CALLS")),
+                                  { qtl::expr(qtl::op::column, std::string("0")) });
+      unsigned long before_row = qtl::count_calls_counter;
+      for( int i=0;i<3;++i ){
+        std::vector<qtl::interval> cols{ qtl::interval(i) };
+        row_fexpr.eval({}, qtl::intvec<lex::scalar>(cols));
+      }
+      unsigned long row_calls = qtl::count_calls_counter - before_row;
+      std::cerr << "§43 per-row COUNT_CALLS(column(0)): " << row_calls
+                << " call(s) across 3 evaluations\n";
+      assert( row_calls == 3 );
+
+      std::cerr << "§43 B1 constant_subtree memo test PASSED\n";
+    }
+
     exit(0);
   }
 #endif

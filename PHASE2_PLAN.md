@@ -334,6 +334,13 @@ the set) is a separate decision after fuzz soak — not in this batch.**
     operators elsewhere not marked inline) — identical 48, same symbol set,
     on both the pre-A4 and post-A4 tree; A4 introduced zero new duplicates.
     This pre-existing issue is out of scope for A4 and not fixed here.
-- Batch B: pending
+- Batch B: DONE — B1 implemented by Sonnet (agent hit session limit before
+  committing; completed verification and commit by supervisor). Naming
+  fallback taken (cachevalue stays as the binding slot, 50+ sites; new
+  `memo` + tri-state `constant_subtree` added). compute_constant_subtree()
+  runs lazily from optree::eval() (not bind()) — §38b/§43 pin behavior;
+  functab entries now {fn, pure}: PRINT impure, ABS/NUMERIC_TO_STRING pure,
+  plus test-only COUNT_CALLS. Xfunc no longer caches. F10c nfa cache
+  untouched (optional memo migration noted as follow-up).
 - Batch C: pending (C1 report gate)
 - Batch D: pending (report gate)
