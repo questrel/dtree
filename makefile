@@ -22,6 +22,13 @@ FENV := AFL_NO_ARITH=1 AFL_EXIT_WHEN_DONE=1 AFL_HANG_TMOUT=100
 FDIR := fuzz
 SPLIT := perl -pe 'BEGIN{$$a="aa"}open STDOUT,">$$ARGV[0]".$$a++;END{}' -
 
+# Recipes pipe into tee, which would otherwise hide a compiler or test failure.
+# bash for pipefail / PIPESTATUS (no .SHELLFLAGS in GNU Make 3.81).
+SHELL := /bin/bash
+# $(COMPILE) removes the old binary first, so a failed build cannot leave a
+# stale one behind to be tested.
+COMPILE = set -o pipefail; rm -f $@;
+
 .SECONDARY:
 .SUFFIXES:
 
@@ -61,7 +68,10 @@ check: $(addsuffix .test.out,$(CHECK_NAMES))
 	@echo "check: PASSED"
 
 %.test.log: %.test.out $(FDIR)/%.in/aa
-	perl -MList::Util=shuffle -e 'print shuffle <>' $(FDIR)/$(*F).in/* | tee $(*F).test.in | ./$(*F).test.out 2>&1 | tee $@
+	perl -MList::Util=shuffle -e 'print shuffle <>' $(FDIR)/$(*F).in/* | tee $(*F).test.in | ./$(*F).test.out 2>&1 | tee $@.part; \
+	got=$${PIPESTATUS[2]}; want=$$(awk -v n=$(*F) '$$1==n{print $$2}' tests-manifest); \
+	if [ $$got != $${want:-0} ]; then echo "$(*F): exit $$got, expected $${want:-0} (output in $@.part)" >&2; rm -f $@; exit 1; fi; \
+	mv $@.part $@
 
 # Auto-deps: compiler-generated header dependencies replace hand-maintained
 # per-target prerequisite lists (which drifted / were dropped). Each recipe
@@ -70,22 +80,22 @@ check: $(addsuffix .test.out,$(CHECK_NAMES))
 # test.cpp), and -include $(wildcard *.d) at the bottom feeds them back in.
 %.test.out: qtl/%.h qtl/out.h qtl/string.h
 	mkdir -p compiles
-	$(CXX) $(CXXFLAGS) -MMD -MP -MF $@.d -MT $@ -o $@ -g3 -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).make.log
+	$(COMPILE) $(CXX) $(CXXFLAGS) -MMD -MP -MF $@.d -MT $@ -o $@ -g3 -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).make.log
 
 # Sanitizer builds
 %.asan.test.out: qtl/%.h qtl/out.h qtl/string.h
-	$(CXX) $(CXXFLAGS) -MMD -MP -MF $@.d -MT $@ -fsanitize=address -o $@ -g3 -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).asan.make.log
+	$(COMPILE) $(CXX) $(CXXFLAGS) -MMD -MP -MF $@.d -MT $@ -fsanitize=address -o $@ -g3 -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).asan.make.log
 
 %.ubsan.test.out: qtl/%.h qtl/out.h qtl/string.h
-	$(CXX) $(CXXFLAGS) -MMD -MP -MF $@.d -MT $@ -fsanitize=undefined -o $@ -g3 -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).ubsan.make.log
+	$(COMPILE) $(CXX) $(CXXFLAGS) -MMD -MP -MF $@.d -MT $@ -fsanitize=undefined -o $@ -g3 -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).ubsan.make.log
 
 %.san.test.out: qtl/%.h qtl/out.h qtl/string.h
-	$(CXX) $(CXXFLAGS) -MMD -MP -MF $@.d -MT $@ -fsanitize=address,undefined -o $@ -g3 -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).san.make.log
+	$(COMPILE) $(CXX) $(CXXFLAGS) -MMD -MP -MF $@.d -MT $@ -fsanitize=address,undefined -o $@ -g3 -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).san.make.log
 
 # Fuzzing builds (uses CXX with -fsanitize=fuzzer if available, otherwise regular build)
 %.fuzz.out: qtl/%.h qtl/out.h qtl/string.h
 	mkdir -p $(FDIR)
-	@if command -v afl-clang++ >/dev/null 2>&1; then \
+	@$(COMPILE) if command -v afl-clang++ >/dev/null 2>&1; then \
 		afl-clang++ $(CXXFLAGS) -MMD -MP -MF $@.d -MT $@ -o $@ -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).fuzz.make.log; \
 	else \
 		$(CXX) $(CXXFLAGS) -MMD -MP -MF $@.d -MT $@ -fsanitize=fuzzer-no-link -o $@ -DTEST_H='"'$<'"' test.cpp 2>&1 | tee ./$(*F).fuzz.make.log || \
