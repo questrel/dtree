@@ -22,10 +22,20 @@ namespace qtl{
   // one more unused function name unless a test calls it by name.
   inline unsigned long count_calls_counter = 0;
   enum class op{
-#define X(n,a,o,f,p) n,
+#define X(n,a,o,f,p,c) n,
     OP_TABLE
 #undef X
 }; // end class op
+  // the last column of OP_TABLE, see operators.h
+  enum class range_capability{ prunes, transparent, opaque };
+  constexpr range_capability capability(op o){
+    switch( o ){
+#define X(n,a,o_,f,p,c) case op::n: return range_capability::c;
+    OP_TABLE
+#undef X
+    }
+    return range_capability::opaque;
+  }
   //  template< class C>
   //class tree;
 
@@ -668,8 +678,7 @@ inline static const std::map<std::string,functab_entry>functab={
 
 #define Xinterval(n,o) T(n,o, return interval(((operand_t)(v[0])).l(), ((operand_t)(v[1])).l() ); )
 
-//#define X(n,a,o,f,p) X ## a(n,o)
-#define X(n,a,o,f,p) X ## f(n,o)
+#define X(n,a,o,f,p,c) X ## f(n,o)
 #if 0
 template<typename Vec=std::vector<operand_t>> static inline operand_t eval_multiplies(const operation &t,const Vec &v){
   V ret=(operand_t)multiplies_identity; 
@@ -866,7 +875,7 @@ inline static const std::vector<methods> tmp={
 #endif
 
  inline static const  std::map<enum op,struct methods>optable{
-#define X(n,a,o,f,p) {\
+#define X(n,a,o,f,p,c) {\
       op::n, \
       /*methods*/{ \
         /*eval*/ eval_ ## n, \
@@ -1093,6 +1102,43 @@ class optree:public BASE_T{
       return {{*(base_t*)this,v},b};
  }
  //  operator base_t(){ return (base_t)*this; }
+ // The expression to test against a RANGE of rows: every column-dependent
+ // part that must not be judged over a range is replaced by unknown, so
+ // admits() on the result returns F only if no row in the range can match.
+ optree range_form()const{
+   optree r(*this);
+   to_range_form(r);
+   return r;
+ }
+ private:
+ static bool uses_column(const base_t &t){
+   if( t.o==qtl::op::column ){ return true; }
+   for( auto const &b:t.branches ){
+     if( uses_column(b) ){ return true; }
+   }
+   return false;
+ }
+ static void to_range_form(base_t &t){
+   if( !uses_column(t) ){ return; } // constant: evaluate as usual
+   switch( qtl::capability(t.o) ){
+   case qtl::range_capability::prunes:{
+     bool plain=true; // every operand a column or a constant
+     for( auto const &b:t.branches ){
+       plain = plain && (b.o==qtl::op::column || !uses_column(b));
+     }
+     // a MATCH pattern must be a constant
+     if( t.o==qtl::op::match && uses_column(t.branches[1]) ){ plain=false; }
+     if( plain ){ return; }
+   };break;
+   case qtl::range_capability::transparent:{
+     for( auto &b:t.branches ){ to_range_form(b); }
+     return;
+   };break;
+   case qtl::range_capability::opaque:{};break;
+   }
+   t=base_t(OP(qtl::op::lit, V(qtl::kleen::U)));
+ }
+ public:
 #define BASE_T std::map<int,std::set<typename V::b_t>>
  class hints:public BASE_T{
    using base_t=BASE_T;
@@ -1125,14 +1171,14 @@ class optree:public BASE_T{
    case qtl::op::equal_to: case qtl::op::not_equal_to: { set(sign(0)); }; break;
    case qtl::op::less: case qtl::op::greater_equal:{ set(sign(-1)); }; break;
    case qtl::op::greater: case qtl::op::less_equal:{ set(sign(1)); }; break;
-   case qtl::op::logical_not: case qtl::op::logical_and: case qtl::op::logical_or: {
+   default: {
+      if( qtl::capability(this->o)!=qtl::range_capability::transparent ){ break; }
       for( auto const &x:this->branches ){
 	for( auto const &h:(optree((base_t)x,x.branches)).hints() ){
 	  ret[h.first].insert(h.second.begin(),h.second.end());
         }
      }
    };break;
-   default: {  };break;
    }
    return ret;
  }
@@ -1176,6 +1222,11 @@ template<typename V=qtl::interval,typename V1=std::vector<V>>
        NOTRACE( std::cerr << (*this).value().stringify() << '=' << (*this).value().eval({},v) << '\n'; )
        return (*this).value().eval({},v);
    }  
+   // see optree::range_form()
+   optexpr range_form()const{
+     if( !(*this).has_value() ){ return *this; }
+     return optexpr((*this).value().range_form());
+   }
  }; // end class optexpr
 #if 1
 // lit_expr: wrap a plain value as a literal expr leaf (op::lit + cachevalue),

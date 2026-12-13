@@ -280,6 +280,9 @@ types:
 cmp   col<"e"    : got.size()=444, traversal_stats{vertices_visited=2, vertices_pruned=1, leaf_rows_evaluated=444, rows_yielded=444}
 match col MATCH "aaa": got.size()=1,   traversal_stats{vertices_visited=2, vertices_pruned=1, leaf_rows_evaluated=444, rows_yielded=1}
 ```
+> **Corrected 2026-12-13**: the claim below holds for comparisons and MATCH only.
+> Arithmetic and functions rejected ranges holding matching rows (C2c findings).
+
 This proves, with numbers, that **`admits()`/`eval()` already prune correctly
 at interior vertices for both comparison and MATCH** once (a) an interior
 vertex exists and (b) the dangling-path-reference bug is avoided:
@@ -533,6 +536,37 @@ store. Counters must show pruned>0 for a selective MATCH (e.g. pattern
 `^aaa$`-ish on the 1,110-key store) — assert it in a §44 test.
 **STOP: report counter deltas before/after + suite state; WAIT for review
 before C3.**
+
+#### C2c findings (2026-12-13): implemented; STOP gate, review before C3
+
+**Interior pruning had been returning wrong results** since C2b made interior
+vertices real. Interval evaluation of arithmetic and functions rejected ranges
+that held matching rows: through the store, `(1-col0) < 0` returned 0 rows
+(5 match) and `NUMERIC_TO_STRING(col0)=="-100"` returned 0 rows (1 matches).
+An eval-level sweep over numeric keys also showed wrong rejections for `col+1`,
+`col-1`, `col*-2`, `col*col`, `10/col`, `ABS`; `negate` and `pow` showed none
+there but stay opaque (unproven). String keys had not shown it.
+
+**Fix**: OP_TABLE has a range-capability column (`prunes`: comparisons, match;
+`transparent`: complement (SQL NOT), logical_and, logical_or; `opaque`: the
+rest). `optree::range_form()` replaces parts that must not be judged over a
+range with unknown; `search_vertex` tests interior vertices against that form.
+Row evaluation is unchanged. `hints()` now recurses through transparent
+operators (so through SQL NOT, and no longer through logical_not). §45 covers
+it and failed before the fix.
+
+**Deviations from the spec above**: "not" means `complement`; `logical_not` is
+opaque because it does not negate (below). MATCH contributes no split hints, so
+a MATCH-only workload never splits; §45's pruned>0 relies on earlier
+comparison splits.
+
+**Open**: `logical_not` returns its operand's truth value (interval
+`operator!` swaps bounds), the same class as F13's `Xlogical`. No parser emits
+it; only `qtl::expr(op::logical_not, ...)` reaches it. Not fixed here.
+
+**Not evaluated**: leak checking (ASAN leak detection is unsupported on this
+machine; the run with `detect_leaks=0` is clean); splits on columns other than
+0 are not specifically exercised by §45; no fuzz soak.
 
 ### C3. SEARCH pruning via match-equivalence
 `SEARCH pat` ≡ `MATCH .*pat.*` for pruning purposes: compile a second

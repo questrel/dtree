@@ -344,8 +344,10 @@ leaf that satisfy the predicate. Since Phase 2 C2b it also accumulates per-leaf
 splitting (DESIGN_NOTES §14c) is live; queries teach the store where to split.
 
 `search_vertex(lattice, path, expr)` → `recursive_generator<row>`: recursively
-traverses the lattice, pruning subtrees whose interval fails `e.admits(p2)`
-(comparisons and, with F2's ±ε boundary flags, MATCH), yielding matching rows.
+traverses the lattice, pruning subtrees whose interval fails `re.admits(p2)`, where
+`re = e.range_form()` (2026-12-13). Only comparisons and MATCH may reject a range;
+`&&`, `||` and `~` pass verdicts through; everything else is unknown over a range.
+Testing `e` itself dropped matching rows for arithmetic and function predicates.
 `path` is taken BY VALUE — coroutine params bound to caller temporaries dangle
 (C2a); see the comment at the signature before changing any of these.
 **Currently uses `co_yield nested_gen` (idiomatic form)**. A `#if 0` block at ~line
@@ -448,7 +450,10 @@ X(lit,0,,lit,lit) \
 X(name,0,,name,lit) \
 ...
 ```
-Column format: `X(name, arity, operator_symbol, fixity, precedence_after)`.
+Column format: `X(name, arity, operator_symbol, fixity, precedence_after, range_capability)`.
+The last column (`prunes` / `transparent` / `opaque`, explained in `operators.h`) says
+what may be concluded about a range of rows. Use `opaque` unless store.h §45 shows
+otherwise. (Added 2026-12-13.)
 Used to generate both `enum class op { lit, name, column, ... }` and the `optable`
 dispatch array entries. Adding a new operation requires adding one `X(...)` line here.
 

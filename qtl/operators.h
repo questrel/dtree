@@ -1,5 +1,13 @@
 #if 1
-//X(name,arity,operator,prefix|postfix|left infix|right infix,precedence after)
+//X(name,arity,operator,prefix|postfix|left infix|right infix,precedence after,range capability)
+// range capability: what may be concluded about a whole RANGE of rows (an
+// interior vertex).  Row-by-row evaluation is unaffected.
+//   prunes      comparisons and MATCH: may reject a range, given operands that
+//               are columns or constants
+//   transparent passes its children's range verdicts through (&&, ||, NOT)
+//   opaque      anything else: unknown over a range.  Interval evaluation of
+//               arithmetic and functions rejected ranges holding matching rows.
+//               logical_not stays opaque: its evaluator does not negate.
 #define multiplies_identity 1
 #define divides_identity 1
 #define plus_identity 0
@@ -7,35 +15,35 @@
 #define logical_or_identity 0
 #define logical_and_identity interval()
 #define OP_TABLE \
-X(lit,0,,lit,lit) \
-X(name,0,,name,lit)			 \
-X(column,0,col,column,lit)		 \
-X(function,1,(),func,lit)		 \
-/*X(interval,3,lit)*/			 \
-/*X(fact,1,!,post,name)*/		 \
-X(negate,01,-,preop,/*fact*/name)		 \
-/*X(abs,1,abs,pre,fact)*/		 \
-X(pow,2,^,right2,/*fact*/negate)		 \
-X(multiplies,2,*,left_,pow)			 \
-X(divides,2,/,left_,pow)			 \
-X(plus,2,+,left_,multiplies)			 \
-X(minus,2,-,left_,multiplies)			 \
-X(equal_to,2,==,in2,plus)			 \
-X(not_equal_to,2,!=,in2,plus)			 \
-X(less,2,<,in2,plus)			 \
-X(greater,2,>,in2,plus)			 \
-X(greater_equal,2,>=,in2,plus)			 \
-X(less_equal,2,<=,in2,plus)			 \
-X(complement,1,~,preop,complement)		 \
+X(lit,0,,lit,lit,opaque) \
+X(name,0,,name,lit,opaque)			 \
+X(column,0,col,column,lit,opaque)		 \
+X(function,1,(),func,lit,opaque)		 \
+/*X(interval,3,lit,opaque)*/			 \
+/*X(fact,1,!,post,name,opaque)*/		 \
+X(negate,01,-,preop,/*fact*/name,opaque)		 \
+/*X(abs,1,abs,pre,fact,opaque)*/		 \
+X(pow,2,^,right2,/*fact*/negate,opaque)		 \
+X(multiplies,2,*,left_,pow,opaque)			 \
+X(divides,2,/,left_,pow,opaque)			 \
+X(plus,2,+,left_,multiplies,opaque)			 \
+X(minus,2,-,left_,multiplies,opaque)			 \
+X(equal_to,2,==,in2,plus,prunes)			 \
+X(not_equal_to,2,!=,in2,plus,prunes)			 \
+X(less,2,<,in2,plus,prunes)			 \
+X(greater,2,>,in2,plus,prunes)			 \
+X(greater_equal,2,>=,in2,plus,prunes)			 \
+X(less_equal,2,<=,in2,plus,prunes)			 \
+X(complement,1,~,preop,complement,transparent)		 \
 /* interval: lo <= x::x < hi  (x::x = "x such that", set-builder notation) */ \
-X(interval,2,<= x::x <,interval,interval)		 \
-X(logical_not,1,!,preop,equal_to)		 \
- /*X(bit_and,02,&,left,equal_to)*/		 \
- /*X(bit_or,02,|,left,bit_and)*/		 \
- X(logical_and,2,&&,logical,logical_and)	 \
-X(logical_or,2,||,logical,logical_or) \
-X(search,2,SEARCH,search,equal_to) \
-X(match,2,MATCH,match,equal_to) \
+X(interval,2,<= x::x <,interval,interval,opaque)		 \
+X(logical_not,1,!,preop,equal_to,opaque)		 \
+ /*X(bit_and,02,&,left,equal_to,opaque)*/		 \
+ /*X(bit_or,02,|,left,bit_and,opaque)*/		 \
+ X(logical_and,2,&&,logical,logical_and,transparent)	 \
+X(logical_or,2,||,logical,logical_or,transparent) \
+X(search,2,SEARCH,search,equal_to,opaque) \
+X(match,2,MATCH,match,equal_to,prunes) \
 // end define OP_TABLE
 
 /* [interval syntax footnote]

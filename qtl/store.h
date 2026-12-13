@@ -46,7 +46,7 @@ namespace qtl {
 struct traversal_stats {
   // search_vertex() invoked (once per lattice vertex visited, leaf or interior).
   inline static unsigned long vertices_visited = 0;
-  // interior vertex child pruned: e.admits(p2) == kleen::F before recursing.
+  // interior vertex child pruned: re.admits(p2) == kleen::F before recursing.
   inline static unsigned long vertices_pruned = 0;
   // search_leaf() considered a row (called satisfies() on it).
   inline static unsigned long leaf_rows_evaluated = 0;
@@ -1928,7 +1928,8 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
     // C2a: materialize an lvalue for the by-ref `e` param — the expr→optexpr
     // conversion at the old call was a dangling temporary; `p` is by value.
     qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> oe(e);
-    for( auto x:search_vertex(root,{},oe) ){
+    const auto re = oe.range_form();
+    for( auto x:search_vertex(root,{},oe,re) ){
       std::cerr << x << "\n";
     }
   }
@@ -1975,7 +1976,7 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
   // that outlives the generator — `l` is the store's lattice member; `e` is
   // dedup_search's by-value copy (interior frames nest inside its lifetime).
   // Outermost callers must pass lvalues for `e`.
-  static  recursive_generator<qtl::row> search_vertex(const lattice &l,path p,const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e){
+  static  recursive_generator<qtl::row> search_vertex(const lattice &l,path p,const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &re){
     ++traversal_stats::vertices_visited;
     TRACE(std::cerr << __PRETTY_FUNCTION__ << " " << __LINE__ << '\n';)
       TRACE(std::cerr << "l.m=" << l.m << '\n';)
@@ -1996,8 +1997,8 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
           TRACE(std::cerr << s << "\n"; )
 	  auto p2 = p+segment(d,s);
 	  TRACE(std::cerr << p2 << "\n"; )
-	  if( e.admits(p2) == kleen::F ){ ++traversal_stats::vertices_pruned; continue; }
-	  co_yield search_vertex(l, p2, e);
+	  if( re.admits(p2) == kleen::F ){ ++traversal_stats::vertices_pruned; continue; }
+	  co_yield search_vertex(l, p2, e, re);
 	}
     }
 #if 0
@@ -2036,7 +2037,8 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
     // unordered_set of the encoded strings is cheaper to hash/compare than
     // qtl::row's element-wise operator< (row.h:272-275, used by std::set).
     std::unordered_set<std::string> seen;
-    for( auto r : search_vertex(l,p,e) ){
+    const auto re = e.range_form(); // what interior vertices are tested against
+    for( auto r : search_vertex(l,p,e,re) ){
       std::string encoded = (std::string)(lex::string)r;
       if( seen.insert(encoded).second ) co_yield r;
     }
@@ -3348,6 +3350,125 @@ using namespace lex::literals;
       assert(qtl::traversal_stats::vertices_visited > 1);
       assert(qtl::traversal_stats::vertices_pruned > 0);
       std::cerr << "§44 C2b adaptive split trigger test PASSED (" << got44b.size() << " rows)\n";
+    }
+
+    // §45 C2c: interior-vertex pruning is exact. Oracle: the engine's own
+    // per-row verdict over EVERY row in the (shared) store; a pruned query
+    // must return exactly those rows. Covers operators that must not prune
+    // (arithmetic, functions: interval evaluation of them rejected ranges
+    // holding matching rows) as well as those that may.
+    {
+      using qtl::op;
+      qtl::test epl;
+      const std::vector<double> nums45{-100,-10,-2,-1,-0.5,0,0.5,1,2,3,10,11,100};
+      for( auto d : nums45 ){
+        epl[qtl::row()] = qtl::row{lex::string(qtl::interval(d).l().value().raw())};
+        for( std::string t : {"a","b","c","d","x"} ){ // two-column rows
+          epl[qtl::row()] = qtl::row{lex::string(qtl::interval(d).l().value().raw()), lex::string(t)};
+        }
+      }
+      auto col = [](const char *i){ return qtl::expr(op::column, std::string(i)); };
+      auto lit = [](const auto &v){ return qtl::expr(qtl::operation(op::lit, qtl::interval(v))); };
+      auto bin = [](op o, const qtl::expr &a, const qtl::expr &b){ return qtl::expr(o, {a, b}); };
+      auto un  = [](op o, const qtl::expr &a){ return qtl::expr(o, {a}); };
+      auto fn  = [](const char *n, const qtl::expr &a){
+        return qtl::expr(qtl::operation(op::function, std::string(n)), {a});
+      };
+      auto adm = [](const qtl::expr &e, const qtl::row &r){
+        std::vector<qtl::interval> ivv;
+        for( const auto &c : r ){ ivv.push_back(qtl::interval(c)); }
+        return qtl::optexpr<qtl::interval,qtl::intvec<lex::scalar>>(e)
+                 .admits(qtl::intvec<lex::scalar>(ivv));
+      };
+      const auto c0 = col("0");
+      const auto lt = bin(op::less, c0, lit(1.0));
+      const auto m  = bin(op::match, c0, lit(std::string("a.*")));
+      const std::vector<qtl::expr> preds{
+        lt, bin(op::greater, c0, lit(1.0)), bin(op::less_equal, c0, lit(0.0)),
+        bin(op::greater_equal, c0, lit(0.0)), bin(op::equal_to, c0, lit(2.0)),
+        bin(op::not_equal_to, c0, lit(2.0)), m, bin(op::match, c0, lit(std::string("b|ca"))),
+        bin(op::logical_and, lt, bin(op::greater, c0, lit(-2.0))),
+        bin(op::logical_or, lt, bin(op::greater, c0, lit(10.0))),
+        un(op::complement, lt), un(op::complement, m),
+        un(op::complement, bin(op::less, col("1"), lit(std::string("c")))),
+        bin(op::less, c0, col("1")),
+        bin(op::less, col("1"), lit(std::string("c"))),
+        // unknown (standing in for an opaque part) under each transparent op
+        un(op::complement, bin(op::search, c0, lit(std::string("a")))),
+        un(op::complement, bin(op::less, bin(op::minus, lit(1.0), c0), lit(0.0))),
+        bin(op::logical_or, bin(op::search, c0, lit(std::string("a"))), lt),
+        bin(op::logical_and, bin(op::search, c0, lit(std::string("a"))), lt),
+        // opaque: must not prune through any of these
+        un(op::logical_not, lt), bin(op::search, c0, lit(std::string("a"))),
+        bin(op::less, bin(op::plus, c0, lit(1.0)), lit(2.0)),
+        bin(op::less, bin(op::minus, lit(1.0), c0), lit(0.0)),
+        bin(op::less, bin(op::multiplies, c0, lit(-2.0)), lit(1.0)),
+        bin(op::greater, fn("ABS", c0), lit(2.0)),
+        bin(op::equal_to, fn("NUMERIC_TO_STRING", c0), lit(std::string("-100"))),
+      };
+      // every operator OP_TABLE lets speak for a range must appear above
+      std::set<op> used;
+      std::function<void(const qtl::tree<qtl::operation<>>&)> walk =
+        [&](const qtl::tree<qtl::operation<>> &t){
+          used.insert(t.o);
+          for( auto const &b:t.branches ){ walk(b); }
+        };
+      for( auto const &e:preds ){ walk(e); }
+#define X(n,a,o_,f,p,c) \
+      if( qtl::capability(op::n)!=qtl::range_capability::opaque && !used.count(op::n) ){ \
+        std::cerr << "§45 no predicate exercises op::" #n "\n"; assert(false); \
+      }
+      OP_TABLE
+#undef X
+      int f45_failures = 0;
+      std::vector<unsigned long> pruned45(preds.size()), want45(preds.size());
+      for( int pass=0; pass<2; ++pass ){ // pass 2 sees pass 1's splits
+        for( std::size_t n=0; n<preds.size(); ++n ){
+          const auto &e = preds[n];
+          std::set<qtl::row> want, got;
+          for( auto r : epl.s[std::vector<lex::scalar>{}] ){
+            if( adm(e, r) == qtl::kleen::T ){ want.insert(r); }
+          }
+          qtl::traversal_stats::reset();
+          for( auto r : epl.s[e] ){ got.insert(r); }
+          pruned45[n] += qtl::traversal_stats::vertices_pruned;
+          want45[n] = want.size();
+          if( got != want ){
+            ++f45_failures;
+            std::cerr << "§45 FAIL pass " << pass << " " << e.stringify()
+                      << ": want " << want.size() << " rows, got " << got.size() << "\n";
+          }
+        }
+      }
+      for( std::size_t n=0; n<preds.size(); ++n ){
+        std::cerr << "§45 rows=" << want45[n] << " pruned=" << pruned45[n]
+                  << "  " << preds[n].stringify() << "\n";
+      }
+      assert(f45_failures == 0);
+      // Exactness alone would be met by never pruning. So each predicate made
+      // only of pruning and transparent operators must also prune, except two
+      // that cannot: != and NOT MATCH (MATCH never says T over a range).
+      for( std::size_t n=0; n<preds.size(); ++n ){
+        used.clear();
+        walk(preds[n]);
+        bool opaque=false;
+        for( auto o : used ){
+          opaque = opaque || (o!=op::column && o!=op::lit &&
+                              qtl::capability(o)==qtl::range_capability::opaque);
+        }
+        const bool cannot = used.count(op::not_equal_to) ||
+          (used.count(op::complement) && used.count(op::match));
+        if( !opaque && !cannot ){ assert(pruned45[n] > 0); }
+      }
+      // MATCH's interval branch is reached end to end. The boundaries it
+      // prunes against come from earlier comparison queries: MATCH itself
+      // contributes no split hints.
+      qtl::traversal_stats::reset();
+      for( auto r : epl.s[bin(op::match, c0, lit(std::string("aaa")))] ){ (void)r; }
+      std::cerr << "§45 MATCH traversal_stats: ";
+      qtl::traversal_stats::print(std::cerr);
+      assert(qtl::traversal_stats::vertices_pruned > 0);
+      std::cerr << "§45 C2c exact pruning test PASSED (" << preds.size() << " predicates)\n";
     }
 
     exit(0);

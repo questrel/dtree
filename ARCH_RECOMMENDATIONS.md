@@ -404,7 +404,7 @@ keeps them from disappearing again.
 | 3 | Add qtl/generator.h | Medium | Low | Tiny | DONE |
 | 4 | Split store.h | Low-Medium | Medium | Large | DONE (path.h/lattice.h/row.h) |
 | 5 | Document std20 vs cppcoro status | Low | Low | Tiny | DONE (header comments) |
-| 6 | Pruning contract in OP_TABLE + observability | High | Medium | Medium | MOSTLY DONE (Phase2 C1/C2a/C2b: counters live, splitting+pruning live; C2c table column still open) |
+| 6 | Pruning contract in OP_TABLE + observability | High | Medium | Medium | MOSTLY DONE (Phase2 C1/C2a/C2b: counters live, splitting+pruning live; C2c table column implemented 2026-12-13; it also fixes wrong rejections by arithmetic/function predicates) |
 | 7 | Split cachevalue into binding/memo | High | Low-Med | Small | DONE (Phase2 B1: memo + constant_subtree + functab pure flags) |
 | 8 | Promote regex engine; layering rule | High/Med | Low | Small-Med | inline half DONE (F9); move to qtl/ still open |
 | 9 | Always-compiled WARN with runtime sink | High | Low | Small | DONE (Phase2 A1: qtl::warn()/warn_count, §42 tests) |
