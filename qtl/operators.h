@@ -7,7 +7,8 @@
 //   transparent passes its children's range verdicts through (&&, ||, NOT)
 //   opaque      anything else: unknown over a range.  Interval evaluation of
 //               arithmetic and functions rejected ranges holding matching rows.
-//               logical_not stays opaque: its evaluator does not negate.
+//               logical_not is kept opaque to be conservative; it could be transparent once
+//               §45 has a pruning case for it.
 #define multiplies_identity 1
 #define divides_identity 1
 #define plus_identity 0
@@ -37,7 +38,7 @@ X(less_equal,2,<=,in2,plus,prunes)			 \
 X(complement,1,~,preop,complement,transparent)		 \
 /* interval: lo <= x::x < hi  (x::x = "x such that", set-builder notation) */ \
 X(interval,2,<= x::x <,interval,interval,opaque)		 \
-X(logical_not,1,!,preop,equal_to,opaque)		 \
+X(logical_not,1,!,lnot,equal_to,opaque)		 \
  /*X(bit_and,02,&,left,equal_to,opaque)*/		 \
  /*X(bit_or,02,|,left,bit_and,opaque)*/		 \
  X(logical_and,2,&&,logical,logical_and,transparent)	 \

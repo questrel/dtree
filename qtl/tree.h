@@ -528,6 +528,21 @@ operand_t  make_interval(const operand_t &a, const operand_t &b){
       std::function<operand_t(const std::vector<operand_t>&)> fn;
       bool pure;
     };
+// all the digits of a number: plain notation for moderate sizes, else d.ddde±n
+static inline std::string decimal_text(const lex::number &x){
+  const lex::number::sem d=(lex::number::sem)x;
+  const std::string sign=d.s<0?"-":"";
+  if( d.is_inf() ){ return sign+"inf"; }
+  if( d.m.empty() ){ return "0"; }
+  const int digits=(int)d.m.size();
+  if( d.e>=0 && d.e<34 ){ // positional, integer part first
+    if( d.e+1>=digits ){ return sign+d.m+std::string(d.e+1-digits,'0'); }
+    return sign+d.m.substr(0,d.e+1)+"."+d.m.substr(d.e+1);
+  }
+  if( d.e<0 && d.e>=-7 ){ return sign+"0."+std::string(-d.e-1,'0')+d.m; }
+  return sign+d.m.substr(0,1)+(digits>1?"."+d.m.substr(1):"")+"e"+std::to_string(d.e);
+}
+
 inline static const std::map<std::string,functab_entry>functab={
        {"ABS",{[](const std::vector<operand_t> &v){
           if( v.size()==0 ){
@@ -541,14 +556,14 @@ inline static const std::map<std::string,functab_entry>functab={
 	  for( auto x:v ){
 	    if( i++ ){ s << ", "; }
 	    if( x.is_point() ){
-              s <<(double)x.l().value();
+              s << decimal_text(x.l().value());
             }else{
 	      if( !x.l().is_inf()||x.u().is_inf() ){
-		s <<  (double)x.l().value() << ((lim)x.l().ma()==infi?" <=":" <");
+		s << decimal_text(x.l().value()) << ((lim)x.l().ma()==infi?" <=":" <");
               }
   	      s << " x::x ";
 	      if( !x.u().is_inf()||x.l().is_inf() ){
-                s <<  ((lim)x.u().ma()==infi?"< ":"<= ") << (double)x.u().value();
+                s <<  ((lim)x.u().ma()==infi?"< ":"<= ") << decimal_text(x.u().value());
 	      }
 	    }
 	  }
@@ -591,7 +606,9 @@ inline static const std::map<std::string,functab_entry>functab={
 		       } \
  )
  
-#define Xpreop(n,o)  T(n,o, return o(operand_t)(v[0]); )
+#define Xpreop(n,o)  T(n,o, if( v[0].is_null() ) return v[0]; return o(operand_t)(v[0]); )
+// logical_not: in the kleen domain, like Xlogical
+#define Xlnot(n,o)  T(n,o, if( v[0].is_null() ) return v[0]; return V(!(qtl::kleen)(operand_t)v[0]); )
 #define Xin2(n,o)  T(n,o, return ((operand_t)(v[0]) o (operand_t)(v[1])); )
 // F10c: Xsearch/Xmatch previously called qtl::regex_to_nfa(pat_) -- a fresh
 // parse + Thompson-construction -- on every single row/vertex evaluation.
@@ -644,6 +661,7 @@ inline static const std::map<std::string,functab_entry>functab={
   if( v.size()==0 ){ \
     return operand_t(n ## _identity);		\
   } \
+  for( auto x:v ){ if( ((operand_t)x).is_null() ) return (operand_t)x; } /* null in, null out */ \
   V ret=v[0]; \
   bool first=true; \
   for( auto x:v ){ \
@@ -815,6 +833,10 @@ static inline ps stri_func(const operation &o,const std::string& s,const Vp &v){
 template<typename Vp=std::vector<ps>>
 static inline ps stri_preop(const operation &o,const std::string& s,const Vp &v){
   return ps(s + " " +  par(o.precedence(),v[0]),o.precedence());
+}
+template<typename Vp=std::vector<ps>>
+static inline ps stri_lnot(const operation &o,const std::string& s,const Vp &v){
+  return ps("NOT " + par(o.precedence(),v[0]),o.precedence());
 }
 template<typename Vp=std::vector<ps>>
 static inline ps stri_interval(const operation &o,const std::string& s,const Vp &v){

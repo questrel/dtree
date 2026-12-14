@@ -87,6 +87,24 @@ using  namespace qtl::literals;
 #define copy_expr( p ) 	( p [ copy_attr ] )
 #define TYPENAME(t) boost::core::demangle(std::string(typeid(t).name()).c_str())
 
+ // The names a statement on table `t` can see: the table's own, then global
+ // ones. Within a namespace an alias comes before a variable of the same name;
+ // a variable appears as a literal, so bind() resolves both.
+ static inline std::map<std::string,expr> names_for(const std::string &t){
+   std::map<std::string,expr> names;
+   for( const std::string &ns : {t, std::string()} ){
+     if( auto a=symtab.find(ns); a!=symtab.end() ){
+       names.insert(a->second.begin(), a->second.end()); // keeps the earlier entry
+     }
+     if( auto v=valtab.find(ns); v!=valtab.end() ){
+       for( auto const &x : v->second ){
+         names.emplace(x.first, qtl::expr(qtl::operation(op::lit, x.second)));
+       }
+     }
+   }
+   return names;
+ }
+
  static auto const assignment_rule=x3::rule<struct assignment, std::pair<std::string,qtl::expr>>{}=
     (name_rule >> lit("=") >> expr_rule)
   [ ([](auto& ctx){
@@ -142,7 +160,7 @@ static auto const assignment_list=
 	 }
 	 for( auto x:at_c<0>(_attr(ctx)) ){
            qtl::cout << x.first << " = " << x.second.stringify() << "\n";;
-	   auto v=x.second.bind(symtab[prefix]).eval(valtab[prefix]);
+	   auto v=x.second.bind(names_for(prefix)).eval();
 	   valtab[prefix][x.first]=v;
 	   if( !prefix.empty() ){
 	     valtab[""][prefix + sep + x.first]=v;
@@ -197,14 +215,15 @@ static auto const alias_list=
 	 }
 	 for( auto x:at_c<0>(_attr(ctx)) ){
 	   std::cout << x.first << " = "  << x.second.stringify() << "\n";
-	   symtab[prefix][x.first]=x.second.bind(symtab[prefix]);;
+	   qtl::expr bound=x.second.bind(names_for(prefix));
+	   symtab[prefix][x.first]=bound;
 	   if( !prefix.empty() ){
-	     symtab[""][prefix + sep + x.first]=x.second;
+	     symtab[""][prefix + sep + x.first]=bound;
 	   }else if( auto f=x.first.find(sep); f>0 && f < x.first.size()-sep.size() ){
-	     symtab[x.first.substr(0,f)][x.first.substr(f+sep.size())]=x.second;
+	     symtab[x.first.substr(0,f)][x.first.substr(f+sep.size())]=bound;
            }
          }
-         TRACE( qtl::cerr << "aliases=" << symtab << '\n'; )
+	 TRACE( qtl::cerr << "aliases=" << symtab << '\n'; )
    })]
 	;
 
@@ -283,14 +302,21 @@ static auto const insert_clause=
 	 auto into= at_c<0>( _attr(ctx) );
 	 std::cout <<  "INTO " << into << '\n';
 	 std::vector<lex::string> v;
+	 bool ranged=false;
 	 for( auto x: at_c<1>( _attr(ctx) ) ){
 	   std::cout <<  x  << '\n';
-           auto y=x.bind(symtab[into]).eval(valtab[into]);
+           auto y=x.bind(names_for(into)).eval();
 	   TRACE( std::cout <<  y  << '\n'; );
+	   // a row holds single values: a wider range (or all values) is refused
+	   if( !y.is_null() && !y.is_point() ){ ranged=true; }
            v.push_back(y.l().value().raw());
          }
 	 NOTRACE( std::cout << v << '\n'; )
-	 file[ into ]=v;
+	 if( ranged ){
+	   std::cout << "error: a range cannot be stored; nothing inserted\n";
+	 }else{
+	   file[ into ]=v;
+	 }
 	 NOTRACE( std::cout << file << '\n'; );
       })]
   ;
@@ -330,7 +356,7 @@ static auto const select_clause=
          }
 	 NOTRACE( std::cout << file << '\n'; );
          auto v = at_c<2>(_attr(ctx))
-             ? file[from][at_c<2>(_attr(ctx))->bind(symtab[from])]
+             ? file[from][at_c<2>(_attr(ctx))->bind(names_for(from))]
              : file[from];
 	 TRACE(std::cout << v.predicate << '\n'; )
 	 for( auto r:v ){
@@ -339,7 +365,7 @@ static auto const select_clause=
 	    if( at_c<0>( _attr(ctx)).which() == 0 ){
 	      if( auto s0=symtab.find(from); s0 != symtab.end() && s0->second.find("*") != s0->second.end() ) {
                 auto p=path()+r;
-	        s0->second["*"s].eval(valtab[from],p);
+	        s0->second["*"s].eval({},p);
 	      }else{
 	        int i=0;
 	        for( auto x:r ){
@@ -352,7 +378,7 @@ static auto const select_clause=
 	      auto p=path()+r;
 	      NOTRACE( std::cout << p << '\n');
 	      for( auto e: boost::get<std::vector<qtl::expr>>( at_c<0>(_attr(ctx)) ) ){
-	        std::cout << e.bind(symtab[from]).eval(valtab[from],p)  << ',';
+	        std::cout << e.bind(names_for(from)).eval({},p)  << ',';
               }
             }
            std::cout << '\n';
@@ -371,40 +397,23 @@ static auto const delete_clause=
          NOTRACE( std::cout << "type(at_c<0>): " << qtl::type_name<decltype( at_c<0>( _attr(ctx) ) )>() << '\n'; );
          NOTRACE( std::cout << "type(at_c<1>): " << qtl::type_name<decltype( at_c<1>( _attr(ctx) ) )>() << '\n'; );
 
-         std::cout << "DEETE ";
+         std::cout << "DELETE ";
 	 std::string from = at_c<0>( _attr(ctx) );
-	 std::cout <<  "FROM " << from << '\n'; 
+	 std::cout <<  "FROM " << from << '\n';
 	 if( at_c<1>(_attr(ctx)) ){
-                 std::cout <<  "WHERE " << at_c<1>( _attr(ctx) )->stringify() << '\n'; 
-	  }
-	   std::vector<std::vector<lex::string>>del;
-	   qtl::expr where;
-	   if( at_c<1>(_attr(ctx)) ){
-	     where=at_c<1>(_attr(ctx))->bind( symtab[from] );
-           }
- 	   for( auto  x:file[ from ] ){	   
-              std::vector<interval> args;
-	      //args.push_back( *at_c<0>( _attr(ctx) ).identifier );
-	      for( auto y:x ){
-	         args.push_back(y);
-              }
-	      NOTRACE(  std::cerr << "args:" << args << '\n'; );
-	      NOTRACE(  std::cerr << (!at_c<1>(_attr(ctx)) || where.eval( valtab[from],args )) << '\n'; );
-	      if( !at_c<1>(_attr(ctx)) || where.eval( valtab[from],args ) ){
-		std::vector<lex::string>d;
-	        //d.push_back( *at_c<0>( _attr(ctx) ).identifier );
-	        for( auto y:x ){
-	          d.push_back(y);
-                }
-		del.push_back(d);
-	      }
-	   }
-	   NOTRACE(  std::cerr << "del:" << del << '\n'; );
-           for( auto d:del ){
-	     NOTRACE( std::cout << "delete(" << d << ")\n"; )
- 	     file[d]=nullptr;
-           }
- 	   NOTRACE( std::cout << file << '\n'; );
+	   std::cout <<  "WHERE " << at_c<1>( _attr(ctx) )->stringify() << '\n';
+	 }
+	 // Delete exactly the rows a SELECT with the same WHERE returns: a row for
+	 // which the condition is unknown stays.
+	 auto v = at_c<1>(_attr(ctx))
+	     ? file[from][at_c<1>(_attr(ctx))->bind(names_for(from))]
+	     : file[from];
+	 std::vector<qtl::row> del; // collected first: deleting changes the store
+	 for( auto r:v ){ del.push_back(r); }
+	 for( auto const &d:del ){
+	   file[std::vector<lex::scalar>(d.begin(), d.end())]=nullptr;
+	 }
+	   NOTRACE( std::cout << file << '\n'; );
       })]
   ;
 
@@ -565,7 +574,81 @@ void parse_test(const std::string &s){
   }
 
 #endif
+// Asserted statement tests. Run before the database file is loaded; they leave
+// no rows or names behind.
+static void statement_tests(){
+  const auto symtab0=qtl::symtab;
+  const auto valtab0=qtl::valtab;
+  int failures=0;
+  // run statements; return what the LAST one printed after its echo
+  auto run=[](const std::vector<std::string> &stmts){
+    std::ostringstream out;
+    auto *old=std::cout.rdbuf(out.rdbuf());
+    for( auto const &s:stmts ){ out.str(""); parse_test(s+"\n"); }
+    std::cout.rdbuf(old);
+    return out.str();
+  };
+  auto count=[](const std::string &hay,const std::string &needle){
+    int n=0;
+    for( auto i=hay.find(needle); i!=std::string::npos; i=hay.find(needle,i+needle.size()) ){ ++n; }
+    return n;
+  };
+  auto expect=[&](const char *what,const std::string &out,const std::string &needle,int n){
+    if( count(out,needle)!=n ){
+      ++failures;
+      std::cerr << "statement test FAIL (" << what << "): want " << n << " of " << needle << " in:\n" << out << '\n';
+    }
+  };
+  // a store with no rows at all (nothing has been loaded or inserted yet)
+  expect("empty store SELECT", run({"SELECT * FROM s0;"}), "_s", 0);
+  expect("empty store SELECT WHERE", run({"SELECT col1 FROM s0 WHERE col1 == 'x';"}), "_s,", 0);
+  run({"DELETE FROM s0;","DELETE FROM s0 WHERE col1 == 'x';"});
+  // ... and querying must leave nothing behind that save() cannot write
+  for( auto const &x : *qtl::store::root.m ){
+    if( !x.second ){ ++failures; std::cerr << "statement test FAIL: a query left a null index entry\n"; }
+  }
+  // DELETE removes exactly what SELECT with the same WHERE returns
+  run({"INSERT INTO s1 VALUES 'keep';","DELETE FROM s1 WHERE column(9) < 1;"});
+  expect("unknown WHERE deletes nothing", run({"SELECT * FROM s1;"}), "\"keep\"", 1);
+  // col0..col9 work in statements
+  run({"INSERT INTO s2 VALUES 'aa','x';","INSERT INTO s2 VALUES 'bb','y';"});
+  auto out=run({"SELECT col2 FROM s2 WHERE col1 == 'aa';"});
+  expect("colN", out, "\"x\"_s,", 1);
+  expect("colN excludes", out, "\"y\"_s,", 0);
+  // TRUE, FALSE
+  expect("TRUE", run({"SELECT col1 FROM s2 WHERE TRUE;"}), "\"aa\"_s,", 1);
+  expect("FALSE", run({"SELECT col1 FROM s2 WHERE FALSE;"}), "\"aa\"_s,", 0);
+  // global variables are visible to INSERT and WHERE; the table's own win
+  run({"SET v='global';","INSERT INTO s3 VALUES v;","SET v='own' INTO s4;","INSERT INTO s4 VALUES v;"});
+  expect("global SET in INSERT", run({"SELECT * FROM s3;"}), "\"global\"", 1);
+  expect("table SET wins", run({"SELECT * FROM s4;"}), "\"own\"", 1);
+  expect("global SET in WHERE", run({"SELECT col1 FROM s3 WHERE col1 == v;"}), "\"global\"_s,", 1);
+  // t.name, and an alias built from colN
+  run({"CREATE TABLE s5 ( k varchare );","INSERT INTO s5 VALUES 'qq';"});
+  expect("t.name", run({"SELECT s5.k FROM s5;"}), "\"qq\"_s,", 1);
+  run({"ALIAS al = col1 INTO s5;"});
+  expect("alias of colN", run({"SELECT al FROM s5 WHERE al == 'qq';"}), "\"qq\"_s,", 1);
+  run({"DELETE FROM s5 WHERE col1 == 'qq';"});
+  expect("delete by colN", run({"SELECT col1 FROM s5;"}), "\"qq\"", 0);
+
+  // a row holds single values: a wider range is refused, a one-point range is its value
+  run({"INSERT INTO s6 VALUES 5<x::x<9;"});
+  run({"INSERT INTO s6 VALUES 'a', x::x<9;"});
+  run({"INSERT INTO s6 VALUES 1/0;"});
+  expect("ranges are not stored", run({"SELECT * FROM s6;"}), "_s", 0);
+  run({"INSERT INTO s7 VALUES x::x=='one';"});
+  run({"INSERT INTO s7 VALUES '';"});
+  expect("a point is stored", run({"SELECT * FROM s7;"}), "\"one\"", 1);
+  expect("the empty string is stored", run({"SELECT * FROM s7;"}), "\"\"_s", 1);
+
+  qtl::store::root.clear();
+  qtl::symtab=symtab0;
+  qtl::valtab=valtab0;
+  assert(failures==0);
+  std::cerr << "statement tests PASSED\n";
+}
 int main(int argc, char *argv[]){
+  statement_tests();
 if( argc==1 || argv [1][0] == '<' ){
   std::ifstream in;
   std::streambuf *cinbuf;

@@ -560,6 +560,8 @@ opaque because it does not negate (below). MATCH contributes no split hints, so
 a MATCH-only workload never splits; §45's pruned>0 relies on earlier
 comparison splits.
 
+**Fixed 2026-12-13 (later the same day)**; the next paragraph is the earlier state.
+
 **Open**: `logical_not` returns its operand's truth value (interval
 `operator!` swaps bounds), the same class as F13's `Xlogical`. No parser emits
 it; only `qtl::expr(op::logical_not, ...)` reaches it. Not fixed here.

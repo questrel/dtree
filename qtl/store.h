@@ -286,6 +286,15 @@ public:
   }; // end class section
 
   //#define BASE_T std::map<path, std::shared_ptr<vertex>,path::lexicographical_less,questrel::shared_memory_allocator<std::map<path,std::shared_ptr<vertex>>::value_type>>
+// add a filter to a handle's predicate: both must hold
+static inline void conjoin(path::optexpr &p, const qtl::expr &e){
+  if( p.has_value() ){
+    p = qtl::expr(qtl::op::logical_and, {p.value(), e});
+  }else{
+    p = e;
+  }
+}
+
 #define BASE_T std::map<path, std::shared_ptr<vertex>, path::lexicographical_less>
   class lattice : public BASE_T {
     using base_t = BASE_T;
@@ -1664,7 +1673,7 @@ public:
 	   if(ret.predicate.expr().has_value()){
 	     std::cerr << ret.predicate.expr()->stringify() << ' := ' << '\n';
 	   })
-       ret.predicate.expr() = e;
+       conjoin(ret.predicate.expr(), e);
       /**/NOTRACE(std::cerr << ret.predicate.expr().has_value() << ": " << ret.predicate.expr()->stringify() << '\n';)
        return ret;
      }
@@ -1982,7 +1991,11 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
     TRACE(std::cerr << __PRETTY_FUNCTION__ << " " << __LINE__ << '\n';)
       TRACE(std::cerr << "l.m=" << l.m << '\n';)
       TRACE(std::cerr << "*l.m=" << *l.m << '\n';)
-      auto v=(*(l.m))[p];
+      // find, not operator[]: a lookup must not leave a null entry behind (an
+    // empty store has no vertex at all, and save() cannot write a null one)
+    auto at=(*(l.m)).find(p);
+    if( at==(*(l.m)).end() || !at->second ){ co_return; }
+    auto v=at->second;
     TRACE(std::cerr << "v=" << v << '\n';)
       TRACE(std::cerr << "*v=" << *v << '\n';)
       TRACE(std::cerr << "!=" << !v << '\n';)
@@ -2209,7 +2222,7 @@ namespace qtl{
      }
      lval operator[]( const expr &t ){
        lval ret=*this;
-       ret.predicate().expr()=t;
+       store::conjoin(ret.predicate().expr(), t);
        return ret;
      }
   }; // end class model::lval
@@ -2338,7 +2351,7 @@ namespace qtl{
 	 TRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << t << ")" << '\n'; )
 	 lval ret=*this;
 	 ret.m=ret.m[t];
-      	 ret.s.predicate.expr()=t;
+      	 store::conjoin(ret.s.predicate.expr(), t);
          TRACE( std::cerr << "ret.s.predicate=" << ret.s.predicate << "\n"; )
 	 return ret;
        }
@@ -3544,6 +3557,18 @@ using namespace lex::literals;
       expect("after delete: a filtered", s46[pre({"t46a"})][low], {});
       assert(f46 == 0);
       std::cerr << "§46 prefix restriction test PASSED (" << a.size() << " + " << b.size() << " rows)\n";
+    }
+
+    // §47 a second filter narrows the first
+    {
+      qtl::store s47;
+      const std::vector<lex::scalar> t{lex::scalar(std::string("t47"))};
+      for( std::string k : {"a","b","c","d"} ){ s47[t] = qtl::row{lex::scalar(k)}; }
+      auto col1 = qtl::expr(qtl::op::column, std::string("1"));
+      std::set<qtl::row> got;
+      for( auto r : s47[t][col1 > std::string("a")][col1 < std::string("d")] ){ got.insert(r); }
+      assert(got.size() == 2);
+      std::cerr << "§47 filter composition test PASSED\n";
     }
 
     exit(0);

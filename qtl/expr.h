@@ -48,7 +48,9 @@ namespace qtl{
         static const auto digitsb=+(digitb >> *( char('\'') >> *digitb ) );
 	static const auto d_num=(char_('.') >> digits) | (digits >> -( char_('.') >> -digits ) );
 	//	static const auto e_num=d_num >> -( char_("eE") >> -char_("+-") >>  digits );
-	static const auto e_num=double_;
+	// must start like a number: double_ alone also reads "inf" and "nan", which
+	// split names such as info or nancy
+	static const auto e_num=&(-char_("+-") >> char_("0-9.")) >> double_;
 	//	static const auto x_num=char_('0')>>char_("xX")>>digitsx;
 	static const auto x_num=(char_('0')>>char_("xX"))>hex;
 	//	static const auto o_num=char_('0')>>             digitso;
@@ -734,6 +736,9 @@ static auto const cmp_rule=expr_rule_t{}=
 		   case (int)op::not_equal_to:{
 		     _val(ctx) = expr(op::lit,interval(a.u(),a.l()));
                    };break;
+		   // x::x > a, x::x >= a: a is the LOWER bound
+		   case (int)op::greater:{ make_cmp_interval(ctx, a, op::less, op::less, interval()); };break;
+		   case (int)op::greater_equal:{ make_cmp_interval(ctx, a, op::less_equal, op::less, interval()); };break;
 		   default:{ 
   	            NOTRACE( std::cerr <<  __LINE__ << "\n"; )
     	            NOTRACE( std::cerr << (void*)&ctx << '\n'; )
@@ -754,6 +759,9 @@ static auto const cmp_rule=expr_rule_t{}=
 		   case (int)op::not_equal_to:{
 		     _val(ctx) = expr(op::lit,interval( a.u(),a.l()));
                    };break;
+		   // a > x::x, a >= x::x: a is the UPPER bound
+		   case (int)op::greater:{ make_cmp_interval(ctx, interval(), op::less_equal, op::less, a); };break;
+		   case (int)op::greater_equal:{ make_cmp_interval(ctx, interval(), op::less_equal, op::less_equal, a); };break;
 		   default:{ 
   	            NOTRACE( std::cerr <<  __LINE__ << "\n"; )
     	            NOTRACE( std::cerr << (void*)&ctx << '\n'; )
@@ -787,7 +795,7 @@ static auto const cmp_rule=expr_rule_t{}=
 
 #if 1
  static auto const not_count=x3::rule<struct not_count, int>{}=
-   (*lexeme[x3::string("NOT") >> !id_char])[
+   (*lexeme[x3::no_case[x3::string("not")] >> !id_char])[
 	       ([](auto& ctx){
          NOTRACE( std::cerr << "NOT_count " << __LINE__ << "\n"; )
         NOTRACE( std::cout << "type(_val): " << qtl::type_name<decltype(_val(ctx))>() << "\n"; )
@@ -840,7 +848,7 @@ static auto const cmp_rule=expr_rule_t{}=
 #endif
 static auto const and_rule=expr_rule_t{}=
   //    (cmp_rule >> *((lit("AND")|lit("&&")) >> cmp_rule))
-    (not_rule >> *((lit("AND")|lit("&&")) > not_rule))
+    (not_rule >> *((lexeme[x3::no_case[lit("and")] >> !(alnum|lit('_'))]|lit("&&")) > not_rule))
      [ ([](auto& ctx){ 	
      using boost::fusion::at_c;
       NOTRACE( std::cerr << "and_rule: " << __LINE__ << "\n"; )
@@ -873,7 +881,7 @@ static auto const and_rule=expr_rule_t{}=
    ;
 
 static auto const or_rule=expr_rule_t{}=
-  (and_rule >> *((lit("OR")|lit("||")) >and_rule))
+  (and_rule >> *((lexeme[x3::no_case[lit("or")] >> !(alnum|lit('_'))]|lit("||")) >and_rule))
      [ ([](auto& ctx){ 	
      using boost::fusion::at_c;
 	NOTRACE( std::cerr << "or_rule: " << __LINE__ << "\n"; )
@@ -921,6 +929,7 @@ static auto const or_rule=expr_rule_t{}=
 
 #if __INCLUDE_LEVEL__ + !defined __INCLUDE_LEVEL__ < 1+defined TEST_H
 #include "bounds.h"
+#include "row.h"
 namespace qtl{
 
  void parse_test(const std::string &s){
@@ -1112,6 +1121,71 @@ using namespace std::string_literals;
   }
   if( !f5_failures ){ std::cerr << "F5 parse tests PASSED\n"; }
   assert(f5_failures == 0);
+}
+
+{ // literals, keywords and one-sided ranges (spec sections 7.1-7.3)
+  auto parsed=[](const std::string &in,qtl::expr &r){
+    std::string s(in); auto b=s.begin(); boost::spirit::x3::ascii::space_type sp;
+    return phrase_parse(b,s.end(),qtl::start_rule,sp,r) && b==s.end();
+  };
+  int failures=0;
+  // each pair must parse completely and evaluate alike
+  struct { const char *in, *same_as; } cases[]={
+    {"1<2 and 2<3","1<2 AND 2<3"}, {"1<2 Or 3<2","1<2 OR 3<2"}, {"not 1<2","NOT 1<2"}, {"Not not 1<2","1<2"},
+    {"x::x > 3","3 < x::x"}, {"x::x >= 3","3 <= x::x"}, {"3 > x::x","x::x < 3"}, {"3 >= x::x","x::x <= 3"},
+    {"0b101","5"}, {"0B11","3"}, {"0x1F","31"}, {"017","17"},
+  };
+  for( auto const &c : cases ){
+    qtl::expr a,b;
+    std::stringstream sa,sb;
+    bool ok=parsed(c.in,a) && parsed(c.same_as,b);
+    if( ok ){ sa << a.eval(); sb << b.eval(); ok=sa.str()==sb.str(); }
+    if( !ok ){ ++failures; std::cerr << "syntax test FAIL: \"" << c.in << "\" is not \"" << c.same_as << "\"\n"; }
+  }
+  // names that merely start with a keyword stay names
+  for( const char *in : {"ANDY","orange","notes","a < nota","info+1","nancy==1","infinity","inf_x < 2"} ){
+    qtl::expr r;
+    if( !parsed(in,r) ){ ++failures; std::cerr << "syntax test FAIL: \"" << in << "\" did not parse\n"; }
+  }
+  if( !(lex::number("-inf") < lex::number("-1e100")) || !(lex::number("1e100") < lex::number("inf")) ){
+    ++failures; std::cerr << "syntax test FAIL: inf strings\n";
+  }
+  if( !failures ){ std::cerr << "syntax tests PASSED\n"; }
+  assert(failures == 0);
+}
+{ // evaluation: negation, null, number text (spec sections 4, 5.4, 5.6)
+  auto col=[](const char *i){ return qtl::expr(qtl::op::column,std::string(i)); };
+  std::vector<qtl::interval> row{qtl::interval(5.0)}; // column 1 is absent
+  auto ev=[&](const qtl::expr &e){ return e.eval({},qtl::intvec<lex::scalar>(row)); };
+  auto text=[](const char *in){ std::string s(in); auto b=s.begin(); boost::spirit::x3::ascii::space_type sp; qtl::expr r;
+    phrase_parse(b,s.end(),qtl::start_rule,sp,r); return r; };
+  int failures=0;
+  auto expect=[&](const char *what,bool ok){ if( !ok ){ ++failures; std::cerr << "evaluation test FAIL: " << what << "\n"; } };
+  expect("logical_not of true", (qtl::kleen)ev(qtl::expr(qtl::op::logical_not,{text("1<2")}))==qtl::kleen::F);
+  expect("logical_not of false", (qtl::kleen)ev(qtl::expr(qtl::op::logical_not,{text("2<1")}))==qtl::kleen::T);
+  expect("column+absent is null", ev(text("column(0)+column(1)")).is_null());
+  expect("column*absent is null", ev(text("column(0)*column(1)")).is_null());
+  expect("negated absent is null", ev(text("-column(1)")).is_null());
+  struct { const char *in, *want; } numbers[]={ {"1234567","1234567"}, {"-100","-100"}, {"1.5","1.5"}, {"0.000125","0.000125"},
+    {"12345678901234567890","12345678901234567890"}, {"1e100","1e100"}, {"0","0"} };
+  for( auto const &n : numbers ){
+    auto v=ev(text((std::string("NUMERIC_TO_STRING(")+n.in+")").c_str()));
+    expect(n.in, v.is_point() && (std::string)(lex::string)v.l().value()==n.want);
+  }
+  // every operand is evaluated exactly once (a function may have a visible effect)
+  for( const char *in : {"-COUNT_CALLS(column(0))", "NOT (COUNT_CALLS(column(0)) < 1)", "COUNT_CALLS(column(0))+1",
+                         "1-COUNT_CALLS(column(0))", "COUNT_CALLS(column(0))*2*3", "COUNT_CALLS(column(0))<1", "COUNT_CALLS(column(0))<1 AND 1<2",
+                         "COUNT_CALLS(column(0)) MATCH 'a'", "'a' SEARCH COUNT_CALLS(column(0))"} ){
+    qtl::count_calls_counter=0;
+    ev(text(in));
+    if( qtl::count_calls_counter!=1 ){ ++failures; std::cerr << "evaluation test FAIL: " << in << " evaluated " << qtl::count_calls_counter << " times\n"; }
+  }
+  qtl::count_calls_counter=0;
+  ev(qtl::expr(qtl::op::logical_not,{text("COUNT_CALLS(column(0))<1")}));
+  expect("logical_not evaluates once", qtl::count_calls_counter==1);
+  expect("0b2 does not throw", lex::number("0b2")==lex::number("0"));
+  if( !failures ){ std::cerr << "evaluation tests PASSED\n"; }
+  assert(failures == 0);
 }
 
 if( argc==1 || argv [1][0] == '<' ){

@@ -179,6 +179,20 @@ public:
     NOTRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << d << ")" << std::endl; )
     static const std::regex num_0("^[-+]?" NUM_0,std::regex::optimize);
     std::smatch sm;
+      static const std::regex infinity("^([-+]?)inf(inity)?$",std::regex::optimize|std::regex::icase);
+      static const std::regex binary_or_octal("^([-+]?)0(?:([bB])([01']+)|([oO])([0-7']+))$",std::regex::optimize);
+      if( std::regex_match(d,sm,infinity) ){ // the same overflow value as a double infinity
+        s=sm[1]=="-"?-1:1; e=std::numeric_limits<number>::max_exponent10+1; m="1"s;
+        return;
+      }
+      // std::stoll does not read the 0b and 0o prefixes
+      if( std::regex_match(d,sm,binary_or_octal) ){
+        std::string digits=sm[2].matched?sm[3]:sm[5];
+        digits.erase(std::remove(digits.begin(),digits.end(),'\''),digits.end());
+        const long long v=std::stoll(digits,nullptr,sm[2].matched?2:8);
+        *this=sem((long long)(sm[1]=="-"?-v:v));
+        return;
+      }
     if( std::regex_search(d,sm,num_0) ){
       try{
         if( sm[1].length() ){
@@ -254,13 +268,16 @@ public:
     }
     sem(const string &_this){
       if( _this.empty() ){ return; }
+    if( _this.view_()=="\xff\xff" ){ // overflow (01 01 arrives here negated)
+      s=1; e=std::numeric_limits<number>::max_exponent10+1; m="1"; return;
+    }
     NOTRACE( std::cerr << __PRETTY_FUNCTION__ << '(' << _this << ')' << '\n'; )
     if( (unsigned char)_this.view_()[0] < (unsigned char)'\x80' ){
       /**/NOTRACE( std::cerr << __PRETTY_FUNCTION__ << "-(-" << _this << "=" << -_this << ")" << std::endl; )
       *this= -sem(-_this);
       return;
     }else if(  (unsigned char)_this._this[0] == (unsigned char)'\x80' ){
-      return; // 0
+      s=0; return; // 0
     }
     NOTRACE( std::cerr << "_this._this:" << _this._this << '\n'; )
     NOTRACE( std::cerr << "_this.std_():" << _this.std_()/*.c_str()*/ << '\n'; )
@@ -309,6 +326,10 @@ public:
   operator string()const{
       /**/NOTRACE( std::cerr << __PRETTY_FUNCTION__ << "(" << *this << ")" << std::endl; )
 	if( m.empty() ){ return string(std::string("\x80")); }
+	// above the supported exponents: the overflow code (is_inf() agrees)
+	if( e>std::numeric_limits<number>::max_exponent10 ){
+	  return string(std::string(s<0?"\x01\x01":"\xff\xff"));
+	}
     auto i=std::upper_bound(schema.begin(),schema.end(),p(*this));
     if( i==schema.begin() ){
       std::cerr << "underflow " << *this << '\n';
@@ -1009,7 +1030,34 @@ void o(double d){
  c[sizeof(double)]='\0';
  std::cout << c << '\n';
 }
+// Values above the supported exponents are one overflow code per sign (ff ff and
+// 01 01), which is also what the IEEE infinities mean here. The projective
+// infinity of ranges is a different thing.
+static void overflow_tests(){
+  int failures=0;
+  auto bytes=[](const lex::number &n){ return (std::string)n.raw(); };
+  auto expect=[&](const char *what,bool ok){ if( !ok ){ ++failures; std::cerr << "overflow test FAIL: " << what << "\n"; } };
+  const std::string up="\xff\xff", down="\x01\x01";
+  expect("inf string", bytes(lex::number("inf"))==up);
+  expect("-inf string", bytes(lex::number("-inf"))==down);
+  expect("double inf", bytes(lex::number(1.0/0.0))==up);
+  expect("double -inf", bytes(lex::number(-1.0/0.0))==down);
+  expect("first exponent above the range", bytes(lex::number("1e6145"))==up);
+  expect("far above the range", bytes(lex::number("-1e7000"))==down);
+  expect("is_inf", lex::number("inf").is_inf() && lex::number("-inf").is_inf() && !lex::number("9.999e6144").is_inf());
+  // read back from the bytes alone
+  auto back=[](const std::string &b){ return (lex::number::sem)lex::number(lex::raw(b)); };
+  expect("overflow reads back", back(up)==lex::number::sem("inf") && back(down)==lex::number::sem("-inf"));
+  expect("overflow reads back infinite", back(up).is_inf() && back(down).is_inf() && back(down).s<0);
+  for( const char *t : {"9.999e6144","-9.999e6144","1e6144","-1","0","1"} ){
+    expect(t, back(bytes(lex::number(t)))==lex::number::sem(t));
+  }
+  expect("order", bytes(lex::number("-inf"))<bytes(lex::number("-9.999e6144")) && bytes(lex::number("9.999e6144"))<bytes(lex::number("inf")));
+  assert(failures==0);
+  std::cerr << "overflow tests PASSED\n";
+}
 int main(int argc, char *argv[]){
+  overflow_tests();
 if( argc==1 || argv[1][0] == '<' ){
   std::ifstream in;
   std::streambuf *cinbuf;
