@@ -947,8 +947,12 @@ TABLE_CMP
    scalar(const T &t):base_t(t){}
    scalar(const lex::number &s):base_t(s){}
    scalar(const char *s):base_t(std::string(s)){}
-   scalar(const std::string &s):base_t(lex::raw(lex::string(s))){}
-   scalar(const lex::string &s):base_t(lex::raw(s)){}
+   // A scalar holds the ENCODED form of its bytes, which compares in the same
+   // order and can be joined with separators. _string() copies a lex::string's
+   // internal bytes as they are; converting a lex::string to std::string (which
+   // lex::raw(s) would do implicitly) decodes them.
+   scalar(const std::string &s):base_t(lex::raw(lex::string::_string(lex::string(s)))){} // a value
+   scalar(const lex::string &s):base_t(lex::raw(lex::string::_string(s))){}             // already encoded
    size_t size(){ return _this.size(); }
 #define f(o) \
   friend bool operator o(const scalar &s, const base_t &n){	\
@@ -1056,7 +1060,37 @@ static void overflow_tests(){
   assert(failures==0);
   std::cerr << "overflow tests PASSED\n";
 }
+// A scalar holds any byte sequence: it reads back unchanged and compares in byte
+// order. (lex::scalar(const char*) parses a number, so strings are std::string.)
+static void byte_string_tests(){
+  int failures=0;
+  using std::string;
+  std::vector<string> v{"", "a", "ab", "\xff", "\xff\xff", "\xff\xff\xff", "\x80", "\x01\x01"};
+  for( const char *t : {"\xfc","\xfd","\xfe","\xff"} ){ v.push_back(string("\xff\xff\xff")+t); v.push_back(string("\xff\xff\xff")+t+t); }
+  for( int n : {1,2,63,64,65,129} ){ v.push_back(string(n,'\0')); }
+  for( const string &z : {string(1,'\0'), string(2,'\0'), string(65,'\0')} ){
+    for( const char *t : {"a","\x7e","\x7f","\x80","\xfd","\xfe","\xff"} ){
+      v.push_back(z+t); v.push_back("a"+z+t); v.push_back(string("a")+t+z);
+    }
+  }
+  std::sort(v.begin(),v.end());
+  v.erase(std::unique(v.begin(),v.end()),v.end());
+  int back=0, order=0;
+  for( std::size_t i=0; i<v.size(); ++i ){
+    const lex::scalar x(v[i]);
+    if( (std::string)x!=v[i] || x.is_null() ){ ++back; }
+    if( i && !(lex::scalar(v[i-1])<x && !(x<lex::scalar(v[i-1])) && !(x==lex::scalar(v[i-1]))) ){ ++order; }
+  }
+  if( back ){ ++failures; std::cerr << "byte string test FAIL: " << back << " of " << v.size() << " read back changed or null\n"; }
+  if( order ){ ++failures; std::cerr << "byte string test FAIL: " << order << " neighbours out of order\n"; }
+  for( double d : {-1e10,-1.5,0.0,1.0,1234567.0} ){ // numbers are untouched
+    if( lex::number(lex::raw(lex::string::_string(lex::scalar(lex::number(d))._this)))!=lex::number(d) ){ ++failures; std::cerr << "byte string test FAIL: number " << d << "\n"; }
+  }
+  assert(failures==0);
+  std::cerr << "byte string tests PASSED (" << v.size() << " values)\n";
+}
 int main(int argc, char *argv[]){
+  byte_string_tests();
   overflow_tests();
 if( argc==1 || argv[1][0] == '<' ){
   std::ifstream in;

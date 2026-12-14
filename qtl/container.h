@@ -404,7 +404,7 @@ class vector:public string{
   }
  set( const lex::raw &r):base_t(r){}
   template< class C, typename = std::enable_if_t< std::is_convertible_v<C,T>> >
-  set( const lex::set<C>& s):base_t((lex::raw)s){}
+  set( const lex::set<C>& s):base_t(lex::raw(lex::string::_string(s))){} // bytes as they are, not decoded
   operator std_t()const{
     NOTRACE( std::cerr << __PRETTY_FUNCTION__ << std::endl; )
     typename base_t::std_t v=*this;

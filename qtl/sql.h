@@ -631,6 +631,11 @@ static void statement_tests(){
   run({"DELETE FROM s5 WHERE col1 == 'qq';"});
   expect("delete by colN", run({"SELECT col1 FROM s5;"}), "\"qq\"", 0);
 
+  // a string with a NUL byte is one value
+  run({"INSERT INTO s8 VALUES 'a\\0b';"});
+  expect("NUL in a selected string", run({"SELECT * FROM s8;"}), "\"a\\0b\"", 1);
+  run({"DELETE FROM s8 WHERE col1 == 'a\\0b';"});
+  expect("delete by a string with a NUL", run({"SELECT * FROM s8;"}), "_s", 0);
   // a row holds single values: a wider range is refused, a one-point range is its value
   run({"INSERT INTO s6 VALUES 5<x::x<9;"});
   run({"INSERT INTO s6 VALUES 'a', x::x<9;"});

@@ -330,9 +330,11 @@ public:
   inherit(size())
 #undef inherit
     auto operator+=(const string &s){ std_()+=_string(s); return view_(); }
-#define inherit(f) template<typename T> auto f(T r){ std_().f(r); return view_(); }
-    inherit(operator+=)
-#undef inherit
+    // Not for lex::string and its subclasses: they must take the overload above,
+    // which appends their encoded bytes. std::string+= would convert them, and
+    // converting decodes.
+    template<typename T, typename=std::enable_if_t<!std::is_base_of_v<lex::string,T>>>
+    auto operator+=(T r){ std_().operator+=(r); return view_(); }
  string():_opt(),_this(){}
  string(std::nullptr_t nullp):_opt("\xff\xff\xff\xff"s),_this(*_opt){}
   bool is_null()const{ return _opt ? *_opt == "\xff\xff\xff\xff"s:_this=="\xff\xff\xff\xff"sv; }

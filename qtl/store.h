@@ -1130,7 +1130,7 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
        auto l=(lex_t)*this;
        //       auto l=(lex_t)*m;
      NOTRACE( std::cerr << "l=" << l << '\n'; )
-       auto s=(std::string)l;
+       auto s=lex::string::_string(l); // the encoded bytes: converting would decode them
      NOTRACE( std::cerr << "s=" << qtl::visible(s) << '\n'; )
        //       auto v=(std::string_view)l;
        //     NOTRACE( std::cerr << "v=" << qtl::visible(v) << '\n'; )
@@ -2056,7 +2056,7 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
     const auto re = e.range_form(); // what interior vertices are tested against
     for( auto r : search_vertex(l,p,e,re) ){
       if( r.size() < prefix.size() || !std::equal(prefix.begin(), prefix.end(), r.begin()) ){ continue; }
-      std::string encoded = (std::string)(lex::string)r;
+      std::string encoded = lex::string::_string((lex::string)r); // encoded, so distinct rows stay distinct
       if( seen.insert(encoded).second ) co_yield r;
     }
     TRACE( traversal_stats::print(std::cerr); )
@@ -3569,6 +3569,58 @@ using namespace lex::literals;
       for( auto r : s47[t][col1 > std::string("a")][col1 < std::string("d")] ){ got.insert(r); }
       assert(got.size() == 2);
       std::cerr << "§47 filter composition test PASSED\n";
+    }
+
+    // §48 any byte sequence: stored, queried, split on, saved and loaded
+    {
+      using std::string;
+      qtl::store s48;
+      qtl::store::root.clear();
+      const std::vector<lex::scalar> all;
+      const std::vector<string> vals{"", string(1,'\0'), string(2,'\0'), string("a\0b",3), string("a\0\x80",3), string("\0\xfe",2),
+        string(70,'\0'), "\xff\xff\xff\xfd", "\xff\xff\xff\xff", "b", "a", string("a\0",2), string("\0\xff",2), "\x80"};
+      std::set<std::vector<string>> want;
+      for( auto const &a : vals ){
+        s48[all] = qtl::row{lex::scalar(a)};
+        want.insert({a});
+        for( auto const &b : vals ){
+          s48[all] = qtl::row{lex::scalar(a), lex::scalar(b)};
+          want.insert({a,b});
+        }
+      }
+      // rows that differ only in where a NUL-led pair sits must stay distinct:
+      // one value "a NUL X b" against the two values "a", "b"
+      for( const char *x : {"|","}","~","\x7f"} ){
+        const string one = string("a\0",2)+x+"b";
+        s48[all] = qtl::row{lex::scalar(one)};
+        want.insert({one});
+      }
+      auto rows = [&](qtl::store::lval h){
+        std::set<std::vector<string>> got;
+        for( auto r : h ){ std::vector<string> v; for( auto const &c : r ){ v.push_back((string)c); } got.insert(v); }
+        return got;
+      };
+      int f48 = 0;
+      auto expect = [&](const char *what, bool ok){ if( !ok ){ ++f48; std::cerr << "§48 FAIL " << what << "\n"; } };
+      expect("stored rows read back", rows(s48[all])==want);
+      // a filter whose constant is itself awkward, so index boundaries are too
+      const string bound("a\0\x80",3);
+      auto pred = qtl::expr(qtl::op::less, {qtl::expr(qtl::op::column, string("0")), qtl::expr(qtl::op::lit, bound)});
+      std::set<std::vector<string>> below;
+      for( auto const &r : want ){ if( r[0]<bound ){ below.insert(r); } }
+      for( int pass=0; pass<3; ++pass ){ expect("filtered query", rows(s48[pred])==below); }
+      auto search = qtl::expr(qtl::op::search, {qtl::expr(qtl::op::column, string("0")), qtl::expr(qtl::op::lit, string("b"))});
+      expect("SEARCH past a NUL", rows(s48[all][search]).count({string("a\0b",3)}));
+      const char *file = "store48.tmp";
+      s48.save(file);
+      qtl::store::root.clear();
+      s48.get(file);
+      std::remove(file);
+      expect("rows survive save and load", rows(s48[all])==want);
+      expect("filtered query after load", rows(s48[pred])==below);
+      qtl::store::root.clear();
+      assert(f48 == 0);
+      std::cerr << "§48 byte sequence test PASSED (" << want.size() << " rows)\n";
     }
 
     exit(0);
