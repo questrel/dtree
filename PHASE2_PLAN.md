@@ -668,6 +668,8 @@ the set) is a separate decision after fuzz soak — not in this batch.**
     debug output with "(maybe due to partial impl)":
     `"a(?=b)"` vs `["ac","ad")` and `"a(?!b)"` vs `["ac","ad")`, both expected
     `true`, both got definite `no`.
+    (2026-12-14: the engine was rewritten; lookarounds are now zero-width and
+    this gap is gone.)
     Root cause traced: `build_nfa`'s LOOKAHEAD/NEG_LOOKAHEAD case
     (re_interval.h ~line 740, the one actually reached — a second
     "(fully implemented)"-commented LOOKAHEAD/NEG_LOOKAHEAD case at ~line 883

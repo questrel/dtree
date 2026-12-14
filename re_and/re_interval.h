@@ -1,1823 +1,802 @@
 #pragma once
 /**
  * @file re_interval.h
- * @brief Regex to NFA conversion and interval intersection testing
- * 
- * This library provides functions to:
- * 1. Convert a regular expression into a Thompson NFA
- * 2. Test if a regex intersects with a string interval [lo, hi)
- * 
- * Supported regex syntax:
- * - Literals: 'a', 'b', '1', etc.
- * - Any character: '.'
- * - Character ranges: 'a-z', '0-9', 'A-Z'
- * - Alternation: 'a|b'
- * - Grouping: '(abc)'
- * - Kleene star: 'a*'
- * - Plus: 'a+' (one or more)
- * - Optional: 'a?' (zero or one)
- * - Character classes: '[abc]', '[a-z]'
+ * @brief Regular expressions over bytes, and whether one can match inside a range
+ *
+ *   nfa n = regex_to_nfa(pattern);            // throws on an invalid pattern
+ *   nfa_match(n, s)                           // the whole string matches
+ *   nfa_search(n, s)                          // some substring matches
+ *   nfa_intersects_interval(n, lo, hi, ...)   // false only if NO string in the
+ *                                             // range matches the whole pattern
+ *
+ * Syntax: JavaScript (ES2018) patterns plus POSIX bracket classes, over bytes
+ * with ASCII classes; `.` excludes only newline. POSIX basic, extended, grep
+ * and egrep can be selected with the std::regex syntax options.
+ *
+ * Matching runs a set of automaton states along the string: linear in its length,
+ * except that look-aheads rerun from each position and back-references need
+ * backtracking. Both work under limits; past one, std::runtime_error is thrown.
+ * With back-references that means a repetition over a few hundred bytes.
  */
 
-#include <set>
+#include <algorithm>
+#include <bitset>
+#include <functional>
+#include <iostream>
 #include <map>
+#include <memory>
+#include <optional>
 #include <queue>
+#include <regex>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
-#include <algorithm>
-#include <regex>
-#include <cctype>
-#include <iostream>
-#include <optional>
-#include <memory>
 
 namespace qtl {
+namespace rx {
 
-/**
- * @brief Parse tree node for regex AST
- * 
- * Represents a node in the abstract syntax tree of a parsed regular expression.
- * Each node has a type indicating what kind of regex construct it represents.
- * 
- * Node types:
- * - CHAR: A single literal character
- * - CONCAT: Concatenation of two sub-expressions (left followed by right)
- * - UNION: Alternation (left | right)
- * - STAR: Kleene star (left*)
- * - EPSILON: Empty string (ε)
- * - DOT: Any character or character range
- * - ANCHOR_START: ^ (start of string/line)
- * - ANCHOR_END: $ (end of string/line)
- * - CHAR_CLASS: Named character class like \d, \w, \s
- * - LOOKAHEAD: Positive lookahead (?=...)
- * - NEG_LOOKAHEAD: Negative lookahead (?!...)
- * - LOOKBEHIND: Positive lookbehind (?<=...)
- * - NEG_LOOKBEHIND: Negative lookbehind (?<!...)
- * - WORD_BOUNDARY: \b word boundary
- * - NONWORD_BOUNDARY: \B non-word boundary
- * - BACKREF: Backreference \1, \2, etc.
- * - NAMED_CLASS: Named character class [[:alpha:]], [[:digit:]], etc.
- * - CAPTURE: Capturing group (...), non-capturing (?:...)
- * - DOTALL: (?s) dot matches newline
- */
-struct re_node {
-  /** @brief Type of regex construct */
-  enum type { 
-    CHAR,        ///< Single literal character
-    CONCAT,      ///< Concatenation (AB)
-    UNION,       ///< Alternation (A|B)
-    STAR,        ///< Kleene star (A*)
-    EPSILON,     ///< Empty string
-    DOT,         ///< Any character or range
-    ANCHOR_START,///< ^ (start anchor)
-    ANCHOR_END,  ///< $ (end anchor)
-    CHAR_CLASS,  ///< Character class like \d, \w, \s
-    LOOKAHEAD,   ///< Positive lookahead (?=...)
-    NEG_LOOKAHEAD,///< Negative lookahead (?!...)
-    LOOKBEHIND,  ///< Positive lookbehind (?<=...)
-    NEG_LOOKBEHIND,///< Negative lookbehind (?<!...)
-    WORD_BOUNDARY,///< \b word boundary
-    NONWORD_BOUNDARY,///< \B non-word boundary
-    BACKREF,     ///< Backreference \1, \2, etc.
-    NAMED_CLASS, ///< Named character class [[:alpha:]], [[:digit:]]
-    CAPTURE,     ///< Capturing group
-    NONCAPTURE,  ///< Non-capturing group (?:...)
-    DOTALL,      ///< (?s) dot matches newline
-    PARTIAL,     ///< Not fully implemented - may match or may not (unknown)
-    WORD_BOUNDARY_IMPL,  ///< \b fully implemented
-    NONWORD_BOUNDARY_IMPL,///< \B fully implemented
-    LOOKAHEAD_IMPL      ///< (?=...) fully implemented
-  };
+using byteset = std::bitset<256>;
+constexpr int max_nesting = 200;       // groups inside groups
+constexpr int max_count = 100000;      // {n,m}
+constexpr size_t max_program = 50000;  // compiled instructions, all lookarounds included
 
-  type t;                ///< Type of this node
-  char ch = 0;           ///< Character for CHAR type
-  char ch2 = 0;          ///< End character for DOT range
-  int capture_id = 0;   ///< Capture group ID or backreference number
-  std::string capture_name; ///< Named capture group name
-  re_node* left = nullptr;   ///< Left child for binary operations
-  re_node* right = nullptr;  ///< Right child for binary operations
-  re_node* inner = nullptr;  ///< Inner expression for lookaround
+inline bool is_word(unsigned char c){
+  return (c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') || c=='_';
+}
+
+// ---- syntax tree ------------------------------------------------------------
+struct node {
+  enum kind { SET, CAT, ALT, REPEAT, GROUP, BACKREF, LOOK, BOL, EOL, WORDB } t;
+  byteset set;                              // SET
+  std::vector<std::shared_ptr<node>> kids;  // CAT, ALT; one child for REPEAT, GROUP, LOOK
+  int min = 0, max = -1;                    // REPEAT; max<0: unbounded
+  bool lazy = false;                        // REPEAT
+  int group = -1;                           // GROUP, BACKREF (capture number, from 1)
+  bool negate = false;                      // LOOK, WORDB
+  bool behind = false;                      // LOOK
+  int program = -1;                         // LOOK: its compiled form
+  explicit node(kind k) : t(k) {}
 };
+using tree = std::shared_ptr<node>;
 
-void delete_re_node(re_node* node);
+class parser {
+  const std::string &s;
+  size_t i = 0;
+  bool basic = false;       // POSIX basic: \( \) \{ \} are special, ( ) { } + ? | are not
+  bool newline_or = false;  // grep, egrep: newline separates alternatives
+  bool dotall = false;      // (?s)
+  int depth = 0;
+  int highest_ref = 0;
 
-/**
- * @brief Recursive descent parser for regular expressions
- * 
- * Parses a regex string into an AST (re_node tree).
- * Supports multiple grammar options via syntax_option_type.
- */
-struct re_parser {
-  std::string s;
-  size_t pos = 0;
-  std::regex_constants::syntax_option_type opts;
-  
-  re_parser(const std::string& str, std::regex_constants::syntax_option_type o) 
-    : s(str), opts(o) {}
-  
-  char peek() { return pos < s.size() ? s[pos] : 0; }
-  void consume(char c) { if (peek() == c) ++pos; }
-  bool has_opt(std::regex_constants::syntax_option_type f) const { 
-    if (opts == 0) return f == std::regex_constants::ECMAScript;
-    return (opts & f) != 0;
+  [[noreturn]] void error(const std::string &what) const {
+    throw std::invalid_argument("regex: " + what + " at offset " + std::to_string(i));
   }
-  
-  re_node* parse() { return parse_expr(); }
-  
-  re_node* make_node(re_node::type type, char ch = 0, char ch2 = 0, re_node* left = nullptr, re_node* right = nullptr) {
-    re_node* n = new re_node();
-    n->t = type;
-    n->ch = ch;
-    n->ch2 = ch2;
-    n->left = left;
-    n->right = right;
-    return n;
+  bool more() const { return i < s.size(); }
+  char peek(size_t k = 0) const { return i+k < s.size() ? s[i+k] : '\0'; }
+  bool eat(const char *t){
+    const size_t n = std::char_traits<char>::length(t);
+    if( s.compare(i, n, t) != 0 ) return false;
+    i += n;
+    return true;
+  }
+  static tree make(node::kind k){ return std::make_shared<node>(k); }
+  static tree set_node(const byteset &b){ tree t = make(node::SET); t->set = b; return t; }
+  static tree literal(unsigned char c){ byteset b; b.set(c); return set_node(b); }
+
+  static byteset range_set(unsigned char lo, unsigned char hi){
+    byteset b;
+    for( int c=lo; c<=hi; ++c ) b.set(c);
+    return b;
+  }
+  static byteset named_set(const std::string &name, bool &known){
+    byteset b;
+    known = true;
+    const byteset digit = range_set('0','9'), lower = range_set('a','z'), upper = range_set('A','Z');
+    byteset space;
+    for( char c : {' ','\t','\n','\v','\f','\r'} ) space.set((unsigned char)c);
+    if( name=="digit" || name=="d" ) return digit;
+    if( name=="lower" ) return lower;
+    if( name=="upper" ) return upper;
+    if( name=="alpha" ) return lower|upper;
+    if( name=="alnum" ) return lower|upper|digit;
+    if( name=="w" || name=="word" ){ b = lower|upper|digit; b.set('_'); return b; }
+    if( name=="space" || name=="s" ) return space;
+    if( name=="blank" ){ b.set(' '); b.set('\t'); return b; }
+    if( name=="xdigit" ) return digit|range_set('a','f')|range_set('A','F');
+    if( name=="cntrl" ){ b = range_set(0,31); b.set(127); return b; }
+    if( name=="print" ) return range_set(32,126);
+    if( name=="graph" ) return range_set(33,126);
+    if( name=="punct" ) return range_set(33,126) & ~(lower|upper|digit);
+    known = false;
+    return b;
+  }
+  // \d \w \s and their complements
+  static bool class_escape(char c, byteset &out){
+    bool known;
+    switch( c ){
+    case 'd': case 'w': case 's': out = named_set(std::string(1,c), known); return true;
+    case 'D': case 'W': case 'S': out = ~named_set(std::string(1,(char)(c-'A'+'a')), known); return true;
+    default: return false;
+    }
+  }
+  int hex_digit(char c) const {
+    if( c>='0' && c<='9' ) return c-'0';
+    if( c>='a' && c<='f' ) return c-'a'+10;
+    if( c>='A' && c<='F' ) return c-'A'+10;
+    return -1;
+  }
+  // a single character written as an escape; i is just past the backslash
+  unsigned char char_escape(){
+    if( !more() ) error("trailing backslash");
+    const char c = s[i++];
+    switch( c ){
+    case 'n': return '\n';
+    case 'r': return '\r';
+    case 't': return '\t';
+    case 'f': return '\f';
+    case 'v': return '\v';
+    case '0': return '\0';
+    case 'x': {
+      const int a = hex_digit(peek()), b = hex_digit(peek(1));
+      if( a<0 || b<0 ) return 'x';
+      i += 2;
+      return (unsigned char)(a*16+b);
+    }
+    default: return (unsigned char)c;
+    }
   }
 
-  // Apply postfix quantifier (*, +, ?, {n,m}) to a base node.
-  re_node* apply_quant(re_node* n) {
-    if (!n) return n;
-    if (peek() == '*') {
-      consume('*');
-      return make_node(re_node::STAR, 0, 0, n);
-    }
-    if (peek() == '+') {
-      consume('+');
-      return make_node(re_node::CONCAT, 0, 0, n, make_node(re_node::STAR, 0, 0, n));
-    }
-    if (peek() == '?') {
-      consume('?');
-      return make_node(re_node::UNION, 0, 0, make_node(re_node::EPSILON), n);
-    }
-    if (peek() == '{') {
-      int lo = 0, hi = 0;
-      parse_brace(lo, hi);
-      if (lo == 0 && hi == 10000) return make_node(re_node::STAR, 0, 0, n);
-      if (lo == 0 && hi == 1) return make_node(re_node::UNION, 0, 0, make_node(re_node::EPSILON), n);
-      if (lo == 1 && hi == 10000) return make_node(re_node::CONCAT, 0, 0, n, make_node(re_node::STAR, 0, 0, n));
-      re_node* result = nullptr;
-      for (int i = 0; i < lo; ++i)
-        result = result ? make_node(re_node::CONCAT, 0, 0, result, n) : n;
-      if (hi > lo) {
-        re_node* opt = make_node(re_node::UNION, 0, 0, make_node(re_node::EPSILON), n);
-        for (int i = lo; i < hi; ++i)
-          result = result ? make_node(re_node::CONCAT, 0, 0, result, opt) : opt;
+  tree bracket(){ // i is just past '['
+    byteset b;
+    const bool negate = eat("^");
+    for(;;){
+      if( !more() ) error("unterminated [");
+      if( eat("]") ) break;
+      byteset item;
+      int lo = -1;
+      if( peek()=='[' && peek(1)==':' ){
+        const size_t end = s.find(":]", i+2);
+        if( end==std::string::npos ) error("unterminated [:");
+        bool known;
+        item = named_set(s.substr(i+2, end-i-2), known);
+        if( !known ) error("unknown character class");
+        i = end+2;
+      }else if( eat("\\") ){
+        if( class_escape(peek(), item) ){ ++i; }
+        else if( eat("b") ){ lo = '\b'; }
+        else{ lo = char_escape(); }
+      }else{
+        lo = (unsigned char)s[i++];
       }
-      return result ? result : n;
+      if( lo>=0 && peek()=='-' && peek(1)!=']' && i+1<s.size() ){
+        ++i;
+        int hi;
+        if( eat("\\") ){
+          byteset unused;
+          if( class_escape(peek(), unused) ) error("class as range end");
+          hi = char_escape();
+        }else{
+          hi = (unsigned char)s[i++];
+        }
+        if( hi<lo ) error("range out of order");
+        item = range_set((unsigned char)lo, (unsigned char)hi);
+      }else if( lo>=0 ){
+        item.set(lo);
+      }
+      b |= item;
     }
-    return n;
+    return set_node(negate ? ~b : b);
   }
 
+  tree group(){ // i is just past the opening parenthesis
+    if( ++depth > max_nesting ) error("nested too deeply");
+    tree t;
+    bool look = false, behind = false, negate = false, capture = true;
+    if( !basic && peek()=='?' ){
+      capture = false;
+      if( eat("?:") ){}
+      else if( eat("?=") ){ look = true; }
+      else if( eat("?!") ){ look = negate = true; }
+      else if( eat("?<=") ){ look = behind = true; }
+      else if( eat("?<!") ){ look = behind = negate = true; }
+      else if( eat("?<") ){
+        const size_t end = s.find('>', i);
+        if( end==std::string::npos || end==i ) error("bad group name");
+        names[s.substr(i, end-i)] = groups+1;
+        i = end+1;
+        capture = true;
+      }else if( eat("?s)") ){
+        dotall = true;
+        --depth;
+        return make(node::CAT); // matches the empty string
+      }else{
+        error("unknown (? group");
+      }
+    }
+    const int number = capture ? ++groups : -1;
+    tree body = alternation();
+    if( !(basic ? eat("\\)") : eat(")")) ) error("missing )");
+    --depth;
+    if( look ){
+      t = make(node::LOOK);
+      t->behind = behind;
+      t->negate = negate;
+    }else if( capture ){
+      t = make(node::GROUP);
+      t->group = number;
+    }else{
+      return body;
+    }
+    t->kids.push_back(body);
+    return t;
+  }
 
-  re_node* parse_expr() {
-    re_node* left = parse_term();
-    if (!left) return nullptr;
-    if (has_opt(std::regex_constants::basic) || has_opt(std::regex_constants::grep)) {
-      while (peek() == '\n') { consume('\n'); re_node* r = parse_term(); if (!r) break; left = make_node(re_node::UNION, 0, 0, left, r); }
-    } else {
-      while (peek() == '|') { consume('|'); re_node* r = parse_term(); if (!r) break; left = make_node(re_node::UNION, 0, 0, left, r); }
+  tree escape(){ // i is just past the backslash
+    if( !more() ) error("trailing backslash");
+    const char c = peek();
+    byteset b;
+    if( class_escape(c, b) ){ ++i; return set_node(b); }
+    if( c=='b' || c=='B' ){ ++i; tree t = make(node::WORDB); t->negate = c=='B'; return t; }
+    if( c>='1' && c<='9' ){
+      ++i;
+      tree t = make(node::BACKREF);
+      t->group = c-'0';
+      highest_ref = std::max(highest_ref, t->group);
+      return t;
     }
-    return left;
+    if( c=='k' && peek(1)=='<' ){
+      const size_t end = s.find('>', i+2);
+      if( end==std::string::npos ) error("bad back-reference name");
+      const auto at = names.find(s.substr(i+2, end-i-2));
+      if( at==names.end() ) error("unknown group name");
+      i = end+1;
+      tree t = make(node::BACKREF);
+      t->group = at->second;
+      return t;
+    }
+    return literal(char_escape());
   }
-  
-  re_node* parse_term() {
-    re_node* left = parse_factor();
-    while (left && peek() && peek() != ')' && peek() != '|' && peek() != '\n') {
-      if (peek() == '*' || peek() == '+' || peek() == '?' || peek() == '{') break;
-      re_node* r = parse_factor();
-      if (!r) break;
-      left = make_node(re_node::CONCAT, 0, 0, left, r);
+
+  tree atom(bool first){
+    const char c = s[i];
+    if( basic && c=='\\' && (peek(1)=='(' ) ){ i += 2; return group(); }
+    ++i;
+    switch( c ){
+    case '.': { byteset b; b.set(); if( !dotall ) b.reset('\n'); return set_node(b); }
+    case '[': return bracket();
+    case '\\': return escape();
+    case '^': return make(node::BOL);
+    case '$': return make(node::EOL);
+    case '(': if( !basic ) return group(); return literal(c);
+    case '*': if( basic && first ) return literal(c); error("nothing to repeat");
+    case '+': case '?': if( basic ) return literal(c); error("nothing to repeat");
+    case '{': {
+      int lo, hi;
+      --i;
+      if( !basic && braces(lo, hi) ) error("nothing to repeat");
+      ++i;
+      return literal(c);
     }
-    // Handle quantifier after the factor (e.g., "a{2}")
-    if (left && peek() == '{') {
-      int min_count = 0, max_count = 0;
-      consume('{');
-      std::string num;
-      while (peek() && peek() != '}' && peek() != ',') { num += peek(); consume(peek()); }
-      min_count = num.empty() ? 0 : std::stoi(num);
-      max_count = min_count;
-      if (peek() == ',') {
-        consume(',');
-        num = "";
-        while (peek() && peek() != '}') { num += peek(); consume(peek()); }
-        max_count = num.empty() ? 10000 : std::stoi(num);
-      }
-      if (peek() == '}') consume('}');
-      
-      // Now apply quantifier to 'left' node
-      if (min_count == 0 && max_count == 10000) {
-        return make_node(re_node::STAR, 0, 0, left);
-      }
-      if (min_count == 0 && max_count == 1) {
-        return make_node(re_node::UNION, 0, 0, make_node(re_node::EPSILON), left);
-      }
-      if (min_count == 1 && max_count == 10000) {
-        return make_node(re_node::CONCAT, 0, 0, left, make_node(re_node::STAR, 0, 0, left));
-      }
-      re_node* result = nullptr;
-      for (int i = 0; i < min_count; ++i) {
-        if (!result) result = left;
-        else { re_node* n = make_node(re_node::CONCAT, 0, 0, result, left); result = n; }
-      }
-      if (max_count > min_count) {
-        re_node* opt = make_node(re_node::UNION, 0, 0, make_node(re_node::EPSILON), left);
-        for (int i = min_count; i < max_count; ++i) {
-          re_node* n = make_node(re_node::CONCAT, 0, 0, result, opt); result = n;
-        }
-      }
-      return result;
+    default: return literal((unsigned char)c);
     }
-    return left;
   }
-  
-  re_node* parse_factor() {
-    if (peek() == '(') {
-      consume('(');
-      // Check for lookahead/lookbehind BEFORE parsing inner expression
-      if (peek() == '?' && has_opt(std::regex_constants::ECMAScript)) {
-        consume('?');
-        char type = peek();
-        if (type == '=') { // positive lookahead (?=...)
-          consume('=');
-          re_node* inner = parse_expr();
-          consume(')');
-          re_node* n = make_node(re_node::LOOKAHEAD);
-          n->inner = inner;
-          return apply_quant(n);
-        }
-        if (type == '!') { // negative lookahead (?!...)
-          consume('!');
-          re_node* inner = parse_expr();
-          consume(')');
-          re_node* n = make_node(re_node::NEG_LOOKAHEAD);
-          n->inner = inner;
-          return apply_quant(n);
-        }
-        if (type == '<') {
-          consume('<');
-          char subtype = peek();
-          if (subtype == '=') { // positive lookbehind (?<=...)
-            consume('=');
-            re_node* inner = parse_expr();
-            consume(')');
-            re_node* n = make_node(re_node::LOOKBEHIND);
-            n->inner = inner;
-            return apply_quant(n);
-          }
-          if (subtype == '!') { // negative lookbehind (?<!...)
-            consume('!');
-            re_node* inner = parse_expr();
-            consume(')');
-            re_node* n = make_node(re_node::NEG_LOOKBEHIND);
-            n->inner = inner;
-            return apply_quant(n);
-          }
-          // Named capture group (?<name>...)
-          if (subtype >= 'a' && subtype <= 'z') {
-            std::string name;
-            name += subtype;
-            while (peek() && peek() != '>') { name += peek(); consume(peek()); }
-            if (peek() == '>') {
-              consume('>');
-              re_node* inner = parse_expr();
-              consume(')');
-              re_node* n = make_node(re_node::CAPTURE);
-              n->capture_name = name;
-              n->inner = inner;
-              return apply_quant(n);
-            }
-          }
-          // Unrecognized (?<...), treat as non-capturing
-          re_node* inner = parse_expr();
-          consume(')');
-          re_node* n = make_node(re_node::NONCAPTURE);
-          n->inner = inner;
-          return apply_quant(n);
-        }
-        if (type == ':') { // non-capturing group (?:...)
-          consume(':');
-          re_node* inner = parse_expr();
-          consume(')');
-          re_node* n = make_node(re_node::NONCAPTURE);
-          n->inner = inner;
-          return apply_quant(n);
-        }
-        if (type == 's') { // (?s) dotall - dot matches newline
-          consume('s');
-          consume(')');
-          re_node* n = make_node(re_node::DOTALL);
-          return apply_quant(n);
-        }
-        // Unrecognized (?...), treat as non-capturing
-        re_node* inner = parse_expr();
-        consume(')');
-        re_node* n = make_node(re_node::NONCAPTURE);
-        n->inner = inner;
-        return apply_quant(n);
-      }
-      // Not a special group, parse as regular group
-      re_node* n = parse_expr();
-      consume(')');
-      return apply_quant(n);
+
+  bool number(int &out){
+    if( !(peek()>='0' && peek()<='9') ) return false;
+    long v = 0;
+    while( peek()>='0' && peek()<='9' ){
+      v = v*10 + (s[i++]-'0');
+      if( v>max_count ) error("repetition count too large");
     }
-    if (peek() == '[') return apply_quant(parse_bracket());
-    if (peek() == '.') {
-      consume('.');
-      if (has_opt(std::regex_constants::basic) || has_opt(std::regex_constants::grep)) {
-        consume('\\');
-      }
-      return apply_quant(make_node(re_node::DOT));
-    }
-    if (peek() == '^') {
-      consume('^');
-      if (has_opt(std::regex_constants::basic) || has_opt(std::regex_constants::grep)) {
-        consume('\\');
-      }
-      return make_node(re_node::ANCHOR_START);
-    }
-    if (peek() == '$') {
-      consume('$');
-      if (has_opt(std::regex_constants::basic) || has_opt(std::regex_constants::grep)) {
-        consume('\\');
-      }
-      return make_node(re_node::ANCHOR_END);
-    }
-    if (peek() == '\\') return apply_quant(parse_escape());
-    if (peek() == '*') {
-      consume('*');
-      if (has_opt(std::regex_constants::basic) || has_opt(std::regex_constants::grep)) {
-        return nullptr;
-      }
-      return make_node(re_node::STAR);
-    }
-    if (peek() == '+') {
-      consume('+');
-      return make_node(re_node::STAR, 0, 0, parse_factor());
-    }
-    if (peek() == '?') {
-      consume('?');
-      return make_node(re_node::UNION, 0, 0, make_node(re_node::EPSILON), parse_factor());
-    }
-    if (peek() == '{') {
-      int min_count = 0, max_count = 0;
-      parse_brace(min_count, max_count);
-      re_node* base = parse_factor();
-      if (!base) return nullptr;
-      if (min_count == 0 && max_count == 10000) {
-        return make_node(re_node::STAR, 0, 0, base);
-      }
-      if (min_count == 0 && max_count == 1) {
-        return make_node(re_node::UNION, 0, 0, make_node(re_node::EPSILON), base);
-      }
-      if (min_count == 1 && max_count == 10000) {
-        return make_node(re_node::CONCAT, 0, 0, base, make_node(re_node::STAR, 0, 0, base));
-      }
-      re_node* result = nullptr;
-      for (int i = 0; i < min_count; ++i) {
-        if (!result) result = base;
-        else { re_node* n = make_node(re_node::CONCAT, 0, 0, result, base); result = n; }
-      }
-      if (max_count > min_count) {
-        re_node* opt = make_node(re_node::UNION, 0, 0, make_node(re_node::EPSILON), base);
-        for (int i = min_count; i < max_count; ++i) {
-          re_node* n = make_node(re_node::CONCAT, 0, 0, result, opt); result = n;
-        }
-      }
-      return result;
-    }
-    if (peek()) { char c = peek(); consume(c); return apply_quant(make_node(re_node::CHAR, c)); }
-    return nullptr;
+    out = (int)v;
+    return true;
   }
-  
-  re_node* parse_escape() {
-    consume('\\');
-    char c = peek();
-    if (!c) return nullptr;
-    consume(c);
-    
-    if (c == 'd') {
-      re_node* n = make_node(re_node::DOT, '0');
-      n->ch2 = '9';
-      return n;
-    }
-    if (c == 'D') {
-      re_node* n = make_node(re_node::DOT, '0');
-      n->ch2 = '9';
-      n->left = make_node(re_node::CHAR, 0);
-      return n;
-    }
-    if (c == 'w') {
-      re_node* n = make_node(re_node::DOT, 'a');
-      n->ch2 = 'z';
-      n->left = make_node(re_node::CHAR, 'A');
-      n->right = make_node(re_node::CHAR, 'Z');
-      return n;
-    }
-    if (c == 'W') {
-      return make_node(re_node::DOT);
-    }
-    if (c == 's') {
-      re_node* n = make_node(re_node::CHAR, ' ');
-      n->ch2 = '\t';
-      return n;
-    }
-    if (c == 'S') {
-      return make_node(re_node::DOT);
-    }
-    if (c == 'b') {
-      return make_node(re_node::WORD_BOUNDARY);
-    }
-    if (c == 'B') {
-      return make_node(re_node::NONWORD_BOUNDARY);
-    }
-    if (c == 'n') return make_node(re_node::CHAR, '\n');
-    if (c == 'r') return make_node(re_node::CHAR, '\r');
-    if (c == 't') return make_node(re_node::CHAR, '\t');
-    
-    // Backreference \1, \2, ... \9
-    if (c >= '1' && c <= '9') {
-      re_node* n = make_node(re_node::BACKREF);
-      n->capture_id = c - '0';
-      return n;
-    }
-    
-    if (c == '(' && (has_opt(std::regex_constants::basic) || has_opt(std::regex_constants::grep))) {
-      return make_node(re_node::UNION, 0, 0, make_node(re_node::EPSILON), nullptr);
-    }
-    if (c == ')' && (has_opt(std::regex_constants::basic) || has_opt(std::regex_constants::grep))) {
-      return make_node(re_node::EPSILON);
-    }
-    if (c == '+' && (has_opt(std::regex_constants::basic) || has_opt(std::regex_constants::grep))) {
-      return make_node(re_node::STAR, 0, 0, parse_factor());
-    }
-    if (c == '?' && (has_opt(std::regex_constants::basic) || has_opt(std::regex_constants::grep))) {
-      return make_node(re_node::UNION, 0, 0, make_node(re_node::EPSILON), parse_factor());
-    }
-    
-    return make_node(re_node::CHAR, c);
+  // {n} {n,} {n,m} (in basic syntax, with backslashes); otherwise leaves i alone
+  bool braces(int &lo, int &hi){
+    const size_t at = i;
+    if( !(basic ? eat("\\{") : eat("{")) || !number(lo) ){ i = at; return false; }
+    hi = lo;
+    if( eat(",") && !number(hi) ) hi = -1;
+    if( !(basic ? eat("\\}") : eat("}")) ){ i = at; return false; }
+    if( hi>=0 && hi<lo ) error("repetition bounds out of order");
+    return true;
   }
-  
-  re_node* parse_brace(int& min_count, int& max_count) {
-    min_count = 0;
-    max_count = 0;
-    if (peek() != '{') return nullptr;
-    consume('{');
-    std::string num;
-    while (peek() && peek() != '}' && peek() != ',') { num += peek(); consume(peek()); }
-    min_count = num.empty() ? 0 : std::stoi(num);
-    max_count = min_count;
-    if (peek() == ',') {
-      consume(',');
-      num = "";
-      while (peek() && peek() != '}') { num += peek(); consume(peek()); }
-      max_count = num.empty() ? 10000 : std::stoi(num);
-    }
-    if (peek() == '}') consume('}');
-    return nullptr;
+
+  bool quantifier(int &lo, int &hi){
+    if( eat("*") ){ lo = 0; hi = -1; return true; }
+    if( !basic && eat("+") ){ lo = 1; hi = -1; return true; }
+    if( !basic && eat("?") ){ lo = 0; hi = 1; return true; }
+    return braces(lo, hi);
   }
-  
-  re_node* parse_bracket() {
-    consume('[');
-    bool negate = false;
-    if (peek() == '^') { negate = true; consume('^'); }
-    
-    // Check for POSIX named character class [[:alpha:]]
-    // After [ or [^, look for [:classname:]
-    if (peek() == ':') {
-      consume(':');
-      std::string class_name;
-      while (peek() && peek() != ':') { class_name += peek(); consume(peek()); }
-      if (peek() == ':') {
-        consume(':');
-        consume(']');
-        consume(']');
-        re_node* n = make_node(re_node::NAMED_CLASS);
-        n->capture_name = class_name;
-        return n;
+
+  tree sequence(){
+    tree seq = make(node::CAT);
+    while( more() ){
+      if( basic ? (peek()=='\\' && peek(1)==')') : (peek()=='|' || peek()==')') ) break;
+      if( newline_or && peek()=='\n' ) break;
+      tree a = atom(seq->kids.empty());
+      int lo, hi;
+      if( quantifier(lo, hi) ){
+        if( a->t==node::BOL || a->t==node::EOL || a->t==node::WORDB || a->t==node::LOOK ) error("nothing to repeat");
+        tree r = make(node::REPEAT);
+        r->min = lo;
+        r->max = hi;
+        if( !basic ) r->lazy = eat("?");
+        r->kids.push_back(a);
+        a = r;
+        if( quantifier(lo, hi) ) error("nothing to repeat");
       }
-      // Not a valid POSIX class - restore what we consumed
-      // We consumed '[:' but it's not valid, so treat '[' as literal
-      // For simplicity, just return DOT for now
-      return make_node(re_node::DOT);
+      seq->kids.push_back(a);
     }
-    
-    // Normal character class like [abc] or [a-z]
-    // For now, return DOT (matches any printable ASCII)
-    return make_node(re_node::DOT);
+    return seq;
+  }
+
+  tree alternation(){
+    tree first = sequence(), alt;
+    while( (!basic && eat("|")) || (newline_or && eat("\n")) ){
+      if( !alt ){ alt = make(node::ALT); alt->kids.push_back(first); }
+      alt->kids.push_back(sequence());
+    }
+    return alt ? alt : first;
+  }
+
+public:
+  int groups = 0;
+  std::map<std::string,int> names;
+
+  parser(const std::string &pattern, std::regex_constants::syntax_option_type opt) : s(pattern) {
+    basic = opt==std::regex::basic || opt==std::regex::grep;
+    newline_or = opt==std::regex::grep || opt==std::regex::egrep;
+  }
+  tree parse(){
+    if( s.size() > max_program ) error("pattern too long");
+    tree t = alternation();
+    if( more() ) error("unmatched )");
+    if( highest_ref > groups ) error("back-reference to a missing group");
+    return t;
   }
 };
 
-/**
- * @brief Single state in a Thompson NFA
- */
-struct nfa_state {
-  int id;
-  std::map<char, std::set<int>> trans;
-  std::set<int> eps;
-  bool accepting = false;
-  bool is_start_anchor = false;  // This state represents ^ (start of string)
-  bool is_end_anchor = false;    // This state represents $ (end of string)
-  
-  // Lookbehind instructions (RE2-style)
-  bool is_lb_write = false;      // This is an LBWrite - records position when lookbehind matches
-  int lb_id = 0;                 // Lookbehind ID (positive for write, used for check)
-  bool is_lb_check = false;      // This is an LBCheck - verifies lookbehind matched at this position
-  int lb_check_id = 0;           // Lookbehind ID to check
-  bool lb_check_negated = false; // For negative lookbehind, check that it did NOT match
+// ---- compiled automaton ------------------------------------------------------
+struct instruction {
+  enum kind { CHAR, SPLIT, JUMP, BOL, EOL, WORDB, LOOK, MATCH } t;
+  int x = 0, y = 0;            // successors (CHAR and assertions continue at x)
+  byteset set;                 // CHAR
+  bool negate = false;         // WORDB
+  const node *look = nullptr;  // LOOK
+};
+using program = std::vector<instruction>;
+
+struct compiled {
+  tree root;
+  std::vector<program> programs;  // [0]: the pattern; the rest: lookaround bodies
+  int groups = 0;
+  bool backrefs = false;          // needs backtracking
+  bool lookaround = false;
+  size_t size = 0;
 };
 
-/**
- * @brief Thompson NFA representation
- */
-struct nfa {
-  std::vector<nfa_state> states;
-  int start = 0;
-  // Owning root of the parse tree (deleter calls delete_re_node to free the
-  // whole node graph recursively). nfa is copied around freely (by value,
-  // e.g. through build_sub_nfa/regex_to_nfa return values); shared_ptr makes
-  // that safe without a hand-written copy ctor/dtor. Interior re_node::left/
-  // right/inner links stay raw non-owning pointers -- only these four roots
-  // need ownership tracking.
-  std::shared_ptr<re_node> parse_tree = nullptr;
-  bool has_partial = false;  // true if NFA contains PARTIAL nodes (uncertain matches)
-  bool has_start_anchor = false;  // true if NFA has ^ anchor
-  bool has_end_anchor = false;    // true if NFA has $ anchor
-
-  // Lookahead info - for checking lookahead assertions during intersection.
-  // These alias into parse_tree's node graph (set via the aliasing
-  // shared_ptr ctor below in regex_to_nfa: same control block/refcount as
-  // parse_tree, different pointee) -- they do NOT own a separate
-  // allocation, so no double-delete risk.
-  std::shared_ptr<re_node> lookahead_node = nullptr; // parse tree node for positive lookahead
-  std::shared_ptr<re_node> neg_lookahead_node = nullptr; // parse tree node for negative lookahead
-  bool has_lookahead = false;       // true if regex has positive lookahead
-  bool has_neg_lookahead = false;   // true if regex has negative lookahead
-
-  // Lookbehind info - for checking lookbehind assertions during intersection
-  std::shared_ptr<re_node> lookbehind_node = nullptr; // parse tree node for positive lookbehind
-  bool has_lookbehind = false;    // true if regex has positive lookbehind
-  bool has_neg_lookbehind = false; // true if regex has negative lookbehind
-  int next_lb_id = 1;              // Next lookbehind ID to assign
-
-  // Pre-built lookaround sub-NFAs (F10c): regex_to_nfa builds these once,
-  // from *_node above, so nfa_match/nfa_search can just reference them
-  // instead of calling build_sub_nfa on every match/search call. shared_ptr
-  // (not a plain nfa member) because nfa can't directly contain itself by
-  // value -- an incomplete-type-of-self data member is ill-formed; a
-  // pointer indirection sidesteps that (nfa need not be complete at the
-  // point shared_ptr<nfa> is declared, only when first constructed).
-  std::shared_ptr<nfa> lookbehind_sub_nfa;
-  std::shared_ptr<nfa> lookahead_sub_nfa;
-  std::shared_ptr<nfa> neg_lookahead_sub_nfa;
-
-  // Backreference info - for matching backreferences during intersection
-  bool has_backref = false;       // true if regex has backreference
-  
-  int add_state() {
-    int id = (int)states.size();
-    states.emplace_back();
-    return id;
+class compiler {
+  compiled &c;
+  int emit(program &p, instruction::kind k){
+    if( ++c.size > max_program ) throw std::invalid_argument("regex: pattern too large");
+    instruction in;
+    in.t = k;
+    p.push_back(in);
+    const int at = (int)p.size()-1;
+    p[at].x = at+1;
+    return at;
   }
-  void add_eps(int from, int to) {
-    if (from < 0 || from >= (int)states.size()) return;
-    states[from].eps.insert(to);
-  }
-  void add_trans(int from, char c, int to) {
-    if (from < 0 || from >= (int)states.size()) return;
-    states[from].trans[c].insert(to);
-  }
-  void set_accepting(int state) {
-    if (state >= 0 && state < (int)states.size()) {
-      states[state].accepting = true;
+  // append code for n; control falls through to the next instruction
+  void code(program &p, node &n){
+    switch( n.t ){
+    case node::SET: { const int a = emit(p, instruction::CHAR); p[a].set = n.set; } break;
+    case node::CAT: for( auto &k : n.kids ) code(p, *k); break;
+    case node::GROUP: code(p, *n.kids[0]); break;
+    case node::ALT: {
+      std::vector<int> ends;
+      for( size_t k=0; k<n.kids.size(); ++k ){
+        if( k+1<n.kids.size() ){
+          const int split = emit(p, instruction::SPLIT);
+          code(p, *n.kids[k]);
+          ends.push_back(emit(p, instruction::JUMP));
+          p[split].y = (int)p.size();
+        }else{
+          code(p, *n.kids[k]);
+        }
+      }
+      for( int e : ends ) p[e].x = (int)p.size();
+    } break;
+    case node::REPEAT: { // every copy is new code: copies never share states
+      for( int k=0; k<n.min; ++k ){
+        const size_t before = c.size;
+        code(p, *n.kids[0]);
+        if( c.size==before ) break; // empty body
+      }
+      if( n.max<0 ){
+        const int split = emit(p, instruction::SPLIT);
+        code(p, *n.kids[0]);
+        const int back = emit(p, instruction::JUMP);
+        p[back].x = split;
+        p[split].y = (int)p.size();
+      }else{
+        std::vector<int> splits;
+        for( int k=n.min; k<n.max; ++k ){
+          splits.push_back(emit(p, instruction::SPLIT));
+          code(p, *n.kids[0]);
+        }
+        for( int sp : splits ) p[sp].y = (int)p.size();
+      }
+    } break;
+    case node::BACKREF: { // the automaton over-approximates it by "any string"
+      c.backrefs = true;
+      const int split = emit(p, instruction::SPLIT);
+      const int any = emit(p, instruction::CHAR);
+      p[any].set.set();
+      p[any].x = split;
+      p[split].y = (int)p.size();
+    } break;
+    case node::LOOK: {
+      c.lookaround = true;
+      if( n.program<0 ){ // one program per lookaround, however often it is repeated
+        program body;
+        code(body, *n.kids[0]);
+        emit(body, instruction::MATCH);
+        n.program = (int)c.programs.size();
+        c.programs.push_back(std::move(body));
+      }
+      const int a = emit(p, instruction::LOOK);
+      p[a].look = &n;
+    } break;
+    case node::BOL: emit(p, instruction::BOL); break;
+    case node::EOL: emit(p, instruction::EOL); break;
+    case node::WORDB: { const int a = emit(p, instruction::WORDB); p[a].negate = n.negate; } break;
     }
+  }
+public:
+  explicit compiler(compiled &out) : c(out) {
+    c.programs.emplace_back();
+    program main;
+    code(main, *c.root);
+    emit(main, instruction::MATCH);
+    c.programs[0] = std::move(main);
   }
 };
 
-/**
- * @brief Compute epsilon closure of a set of NFA states
- * @param nfa The NFA to operate on
- * @param states Initial set of states
- * @return Set of states in the epsilon closure
- */
-inline std::set<int> eps_closure(const nfa& nfa, const std::set<int>& states) {
-  std::set<int> result = states;
-  std::queue<int> q;
-  for (int s : states) q.push(s);
-  while (!q.empty()) {
-    int cur = q.front(); q.pop();
-    if (cur < 0 || cur >= (int)nfa.states.size()) continue;
-    for (int t : nfa.states[cur].eps) {
-      if (!result.count(t)) { result.insert(t); q.push(t); }
+// What a position looks like: the bytes on either side (-1: none) and how to
+// judge a lookaround there.
+struct position {
+  int before, after;
+  std::function<bool(const node&)> look;
+};
+
+// All instructions reachable from `from` without consuming, at position `at`.
+inline std::vector<int> closure(const program &p, const std::vector<int> &from, const position &at){
+  std::vector<char> seen(p.size(), 0);
+  std::vector<int> todo(from), out;
+  while( !todo.empty() ){
+    const int pc = todo.back();
+    todo.pop_back();
+    if( seen[pc] ) continue;
+    seen[pc] = 1;
+    const instruction &in = p[pc];
+    bool pass = false;
+    switch( in.t ){
+    case instruction::CHAR: case instruction::MATCH: out.push_back(pc); break;
+    case instruction::SPLIT: todo.push_back(in.y); todo.push_back(in.x); break;
+    case instruction::JUMP: pass = true; break;
+    case instruction::BOL: pass = at.before<0; break;
+    case instruction::EOL: pass = at.after<0; break;
+    case instruction::WORDB: {
+      const bool a = at.before>=0 && is_word((unsigned char)at.before);
+      const bool b = at.after>=0 && is_word((unsigned char)at.after);
+      pass = (a!=b) != in.negate;
+    } break;
+    case instruction::LOOK: pass = at.look(*in.look); break;
     }
-  }
-  return result;
-}
-
-/**
- * @brief Compute move (character transition) of a set of states
- * @param nfa The NFA to operate on
- * @param states Current set of states
- * @param c Character to transition on
- * @return Set of states reachable after consuming character c
- */
-inline std::set<int> move(const nfa& nfa, const std::set<int>& states, char c) {
-  std::set<int> result;
-  for (int s : states) {
-    if (s < 0 || s >= (int)nfa.states.size()) continue;
-    auto it = nfa.states[s].trans.find(c);
-    if (it != nfa.states[s].trans.end()) {
-      for (int t : it->second) result.insert(t);
-    }
-  }
-  return result;
-}
-
-/**
- * @brief Build Thompson NFA from a parse tree node
- * @param node Parse tree node to convert
- * @param nfa NFA being built (modified in place)
- * @param out Map from parse nodes to their (start, accept) state pairs
- */
-inline void build_nfa(re_node* node, nfa& n, std::map<re_node*, std::pair<int, int>>& out) {
-  if (!node) return;
-  
-  if (node->t == re_node::ANCHOR_START) {
-    int s = n.add_state();
-    int e = n.add_state();
-    n.states[s].is_start_anchor = true;
-    n.add_eps(s, e);
-    out[node] = {s, e};
-    return;
-  }
-  if (node->t == re_node::ANCHOR_END) {
-    int s = n.add_state();
-    int e = n.add_state();
-    n.states[e].is_end_anchor = true;
-    n.add_eps(s, e);
-    out[node] = {s, e};
-    return;
-  }
-  
-  if (node->t == re_node::CHAR || node->t == re_node::DOT) {
-    int s = n.add_state();
-    int e = n.add_state();
-    if (node->t == re_node::CHAR) n.add_trans(s, node->ch, e);
-    else if (node->ch2 != 0) {
-      for (char c = node->ch; c <= node->ch2; ++c) n.add_trans(s, c, e);
-    } else {
-      for (char c = 33; c <= 126; ++c) n.add_trans(s, c, e);
-    }
-    n.set_accepting(e);
-    out[node] = {s, e};
-    return;
-  }
-  if (node->t == re_node::EPSILON) {
-    int s = n.add_state();
-    int e = n.add_state();
-    n.add_eps(s, e);
-    out[node] = {s, e};
-    return;
-  }
-  if (node->t == re_node::CONCAT) {
-    // Special handling for negative lookbehind: CONCAT(NEG_LOOKBEHIND, right)
-    // Add prefix loop to allow any chars before right part
-    if (node->left && node->left->t == re_node::NEG_LOOKBEHIND && node->right) {
-      build_nfa(node->left, n, out);
-      auto [lstart, lend] = out[node->left];
-      build_nfa(node->right, n, out);
-      auto [rstart, rend] = out[node->right];
-      
-      // Add direct path lstart -> rstart
-      n.add_eps(lstart, rstart);
-      
-      // Add loop for any prefix
-      int loop = n.add_state();
-      n.add_eps(lstart, loop);
-      for (char c = 'a'; c <= 'z'; c++) n.add_trans(loop, c, rstart);
-      for (char c = 'A'; c <= 'Z'; c++) n.add_trans(loop, c, rstart);
-      
-      out[node] = {lstart, rend};
-      return;
-    }
-    
-    build_nfa(node->left, n, out);
-    build_nfa(node->right, n, out);
-    auto [lstart, lend] = out[node->left];
-    auto [rstart, rend] = out[node->right];
-    n.add_eps(lend, rstart);
-    out[node] = {lstart, rend};
-    return;
-  }
-  if (node->t == re_node::UNION) {
-    int s = n.add_state();
-    int e = n.add_state();
-    build_nfa(node->left, n, out);
-    build_nfa(node->right, n, out);
-    auto [lstart, lend] = out[node->left];
-    auto [rstart, rend] = out[node->right];
-    n.add_eps(s, lstart); n.add_eps(s, rstart);
-    n.add_eps(lend, e); n.add_eps(rend, e);
-    out[node] = {s, e};
-    return;
-  }
-  if (node->t == re_node::STAR) {
-    int s = n.add_state();
-    int e = n.add_state();
-    if (node->left) {
-      build_nfa(node->left, n, out);
-      auto [lstart, lend] = out[node->left];
-      n.add_eps(s, lstart);
-      n.add_eps(lend, e);
-      n.add_eps(lend, lstart);
-      n.add_eps(s, e);
-    } else {
-      n.add_eps(s, e);
-    }
-    out[node] = {s, e};
-    return;
-  }
-  // Handle lookahead - build inner expression but treat as zero-width assertion
-  if (node->t == re_node::LOOKAHEAD || node->t == re_node::NEG_LOOKAHEAD) {
-    n.has_partial = true;
-    int s = n.add_state();
-    int e = n.add_state();
-    // Build inner to check, but don't connect it to consume input
-    if (node->inner) {
-      build_nfa(node->inner, n, out);
-      auto [istart, iend] = out[node->inner];
-      n.add_eps(s, istart);
-      n.add_eps(iend, e);
-    } else {
-      n.add_eps(s, e);
-    }
-    out[node] = {s, e};
-    return;
-  }
-  // Handle lookbehind - fundamentally different for positive vs negative
-  // Positive: (?<=a)b means "b preceded by a" - check 'a' then 'b'
-  // Negative: (?<!a)b means "b NOT preceded by a" - skip if 'a', otherwise 'b'
-  if (node->t == re_node::LOOKBEHIND || node->t == re_node::NEG_LOOKBEHIND) {
-    n.has_partial = true;
-    bool is_neg = (node->t == re_node::NEG_LOOKBEHIND);
-    int lb_id = n.next_lb_id++;
-    
-    if (is_neg) {
-      n.has_neg_lookbehind = true;
-    } else {
-      n.has_lookbehind = true;
-    }
-    
-    // For positive lookbehind: s -> inner -> check -> e
-    // For negative lookbehind: We need a different structure
-    // The key is: negative lookbehind should fail if the inner pattern COULD match
-    // at the position before the current character
-    
-    int s = n.add_state();
-    int e = n.add_state();
-    
-    if (node->inner) {
-      if (!is_neg) {
-        // Positive lookbehind: match inner, THEN check
-        build_nfa(node->inner, n, out);
-        auto [istart, iend] = out[node->inner];
-        
-        int check_state = n.add_state();
-        n.states[check_state].is_lb_check = true;
-        n.states[check_state].lb_check_id = lb_id;
-        n.states[check_state].lb_check_negated = false;
-        
-        n.add_eps(iend, check_state);
-        n.add_eps(check_state, e);
-        n.add_eps(s, istart);
-      } else {
-        // Negative lookbehind is inside a CONCAT
-        // The CONCAT handling should add the prefix loop
-        // For now, just skip inner pattern
-        n.add_eps(s, e);
-      }
-    } else {
-      // No inner pattern
-      int check_state = n.add_state();
-      n.states[check_state].is_lb_check = true;
-      n.states[check_state].lb_check_id = lb_id;
-      n.states[check_state].lb_check_negated = is_neg;
-      n.add_eps(s, check_state);
-      n.add_eps(check_state, e);
-    }
-    
-    out[node] = {s, e};
-    return;
-  }
-  // Handle named character classes [[:alpha:]], [[:digit:]], etc.
-  if (node->t == re_node::NAMED_CLASS) {
-    int s = n.add_state();
-    int e = n.add_state();
-    std::string name = node->capture_name;
-    if (name == "alpha" || name == "alnum") {
-      for (char c = 'A'; c <= 'Z'; ++c) n.add_trans(s, c, e);
-      for (char c = 'a'; c <= 'z'; ++c) n.add_trans(s, c, e);
-      if (name == "alpha") {
-        // alpha is just letters
-      } else {
-        for (char c = '0'; c <= '9'; ++c) n.add_trans(s, c, e);
-      }
-    } else if (name == "digit" || name == "xdigit") {
-      for (char c = '0'; c <= '9'; ++c) n.add_trans(s, c, e);
-      if (name == "xdigit") {
-        for (char c = 'A'; c <= 'F'; ++c) n.add_trans(s, c, e);
-        for (char c = 'a'; c <= 'f'; ++c) n.add_trans(s, c, e);
-      }
-    } else if (name == "space") {
-      n.add_trans(s, ' ', e);
-      n.add_trans(s, '\t', e);
-      n.add_trans(s, '\n', e);
-      n.add_trans(s, '\r', e);
-      n.add_trans(s, '\f', e);
-      n.add_trans(s, '\v', e);
-    } else if (name == "upper") {
-      for (char c = 'A'; c <= 'Z'; ++c) n.add_trans(s, c, e);
-    } else if (name == "lower") {
-      for (char c = 'a'; c <= 'z'; ++c) n.add_trans(s, c, e);
-    } else if (name == "punct") {
-      for (char c = 33; c <= 47; ++c) n.add_trans(s, c, e);
-      for (char c = 58; c <= 64; ++c) n.add_trans(s, c, e);
-      for (char c = 91; c <= 96; ++c) n.add_trans(s, c, e);
-      for (char c = 123; c <= 126; ++c) n.add_trans(s, c, e);
-    } else if (name == "graph") {
-      for (char c = 33; c <= 126; ++c) n.add_trans(s, c, e);
-    } else if (name == "print") {
-      for (char c = 32; c <= 126; ++c) n.add_trans(s, c, e);
-    } else if (name == "blank") {
-      n.add_trans(s, ' ', e);
-      n.add_trans(s, '\t', e);
-    } else {
-      // Unknown class - match nothing
-    }
-    out[node] = {s, e};
-    return;
-  }
-  // Handle word boundaries \b - fully implemented
-  if (node->t == re_node::WORD_BOUNDARY) {
-    // Word boundary: transition from non-word to word char or vice versa
-    // We handle this in the intersection algorithm by checking adjacent chars
-    int s = n.add_state();
-    int e = n.add_state();
-    // Mark this state as needing special handling
-    n.has_partial = true;
-    n.add_eps(s, e);
-    out[node] = {s, e};
-    return;
-  }
-  // Handle non-word boundaries \B
-  if (node->t == re_node::NONWORD_BOUNDARY) {
-    int s = n.add_state();
-    int e = n.add_state();
-    n.has_partial = true;
-    n.add_eps(s, e);
-    out[node] = {s, e};
-    return;
-  }
-  // Handle lookahead (fully implemented)
-  // Lookahead requires checking the pattern without consuming input
-  // We store a flag that this node needs special handling in the intersection algorithm
-  if (node->t == re_node::LOOKAHEAD) {
-    int s = n.add_state();
-    int e = n.add_state();
-    // Mark as needing special handling - we'll evaluate lookahead during intersection
-    n.has_partial = true;
-    // For now, also store the lookahead in the output map so we can access it later
-    // The lookahead is built but not connected via epsilon
-    if (node->inner) {
-      build_nfa(node->inner, n, out);
-      // Store the lookahead start/end in a special way - we need to access it later
-    }
-    // Connect via epsilon as fallback (for when lookahead can't be evaluated)
-    n.add_eps(s, e);
-    out[node] = {s, e};
-    return;
-  }
-  // Handle negative lookahead
-  if (node->t == re_node::NEG_LOOKAHEAD) {
-    int s = n.add_state();
-    int e = n.add_state();
-    n.has_partial = true;
-    if (node->inner) {
-      build_nfa(node->inner, n, out);
-    }
-    n.add_eps(s, e);
-    out[node] = {s, e};
-    return;
-  }
-  // Handle dot-all mode - just treat as normal since '.' already matches standard chars
-  if (node->t == re_node::DOTALL) {
-    int s = n.add_state();
-    int e = n.add_state();
-    n.add_eps(s, e);
-    out[node] = {s, e};
-    return;
-  }
-  // Handle non-capturing groups (?:...) - just pass through
-  if (node->t == re_node::NONCAPTURE) {
-    if (node->inner) {
-      build_nfa(node->inner, n, out);
-      out[node] = out[node->inner];
-    } else {
-      int s = n.add_state();
-      int e = n.add_state();
-      n.add_eps(s, e);
-      out[node] = {s, e};
-    }
-    return;
-  }
-  // Handle backreferences - treat as epsilon (not fully implemented)
-  if (node->t == re_node::BACKREF) {
-    n.has_partial = true;
-    int s = n.add_state();
-    int e = n.add_state();
-    n.add_eps(s, e);
-    out[node] = {s, e};
-    return;
-  }
-  // PARTIAL nodes always make the NFA uncertain
-  if (node->t == re_node::PARTIAL) {
-    n.has_partial = true;
-    int s = n.add_state();
-    int e = n.add_state();
-    n.add_eps(s, e);
-    out[node] = {s, e};
-    return;
-  }
-}
-
-// Postfix-quantifier expansion (apply_quant, e.g. "a+" -> CONCAT(a, STAR(a)),
-// and the {lo,hi} brace expansion) reuses the same re_node* as more than one
-// child to avoid cloning -- the parse tree is therefore actually a DAG, not
-// a strict tree. Track visited nodes so a shared subtree is deleted exactly
-// once regardless of how many parents reference it (a naive unconditional
-// recursive delete here would double-free those shared nodes). A separate
-// name (not an overload of delete_re_node) avoids "address of overloaded
-// function" ambiguity where delete_re_node's bare name is used as a
-// shared_ptr deleter (nfa::parse_tree in regex_to_nfa).
-inline void delete_re_node_seen(re_node* node, std::set<re_node*>& seen) {
-  if (!node || seen.count(node)) return;
-  seen.insert(node);
-  delete_re_node_seen(node->left, seen);
-  delete_re_node_seen(node->right, seen);
-  delete_re_node_seen(node->inner, seen);
-  delete node;
-}
-
-inline void delete_re_node(re_node* node) {
-  std::set<re_node*> seen;
-  delete_re_node_seen(node, seen);
-}
-
-/**
- * @brief Convert a regular expression to a Thompson NFA
- * 
- * @param re Regular expression string
- * @param opt Syntax option (ECMAScript, basic, extended, grep, egrep)
- * @return Thompson NFA representing the regex language
- * 
- * Supported grammars:
- * - ECMAScript (default): a* + ? . [a-z] \d \w \s ^ $ ( )
- * - basic: BRE - limited, \( \) \{ \} * \\ 
- * - extended: ERE - like ECMAScript but different anchoring
- * - grep: Basic with newline alternation
- * - egrep: Extended like grep -E
- * 
- * Example:
- * @code
-  * nfa n = regex_to_nfa("(a|b)*", std::regex::ECMAScript);
- * nfa bre = regex_to_nfa("\\(a\\|b\\)*", std::regex::basic);
- * @endcode
- */
-nfa regex_to_nfa(const std::string& re, std::regex_constants::syntax_option_type opt);
-
-// Forward-declared so regex_to_nfa can build the lookaround sub-NFAs once
-// (F10c); defined below, after build_nfa.
-nfa build_sub_nfa(re_node* node);
-
-inline nfa regex_to_nfa(const std::string& re) {
-  return regex_to_nfa(re, std::regex::ECMAScript);
-}
-
-inline nfa regex_to_nfa(const std::string& re, std::regex_constants::syntax_option_type opt) {
-  if (opt == 0) opt = std::regex::ECMAScript;
-  nfa n;
-  if (re.empty()) { int s = n.add_state(); int e = n.add_state(); n.add_eps(s, e); n.set_accepting(e); return n; }
-  if (opt != std::regex::ECMAScript && opt != std::regex::basic && 
-      opt != std::regex::extended && opt != std::regex::grep && opt != std::regex::egrep) {
-    opt = std::regex::ECMAScript;
-  }
-  re_parser p{re, opt};
-  n.parse_tree = std::shared_ptr<re_node>(p.parse(), delete_re_node);
-  std::map<re_node*, std::pair<int, int>> out;
-  build_nfa(n.parse_tree.get(), n, out);
-  if (!out.empty()) {
-    auto [start, accept] = out[n.parse_tree.get()];
-    n.start = start;
-    // Clear accepting flags set by sub-NFAs during incremental build; only the
-    // root's end state is the true accepting state for the whole pattern.
-    for (auto& st : n.states) st.accepting = false;
-    n.set_accepting(accept);
-  }
-
-  // Scan parse tree for anchors
-  std::function<void(re_node*)> scan_anchors = [&](re_node* node) {
-    if (!node) return;
-    if (node->t == re_node::ANCHOR_START) { n.has_start_anchor = true; }
-    if (node->t == re_node::ANCHOR_END) { n.has_end_anchor = true; }
-    scan_anchors(node->left);
-    scan_anchors(node->right);
-    scan_anchors(node->inner);
-  };
-  scan_anchors(n.parse_tree.get());
-  
-  // Scan for lookbehind and build separate NFA for lookbehind pattern
-  std::function<void(re_node*)> scan_lookbehind = [&](re_node* node) {
-    if (!node) return;
-    scan_lookbehind(node->left);
-    scan_lookbehind(node->right);
-    scan_lookbehind(node->inner);
-    if (node->t == re_node::LOOKBEHIND) {
-      n.has_lookbehind = true;
-      n.lookbehind_node = std::shared_ptr<re_node>(n.parse_tree, node->inner);
-    }
-    if (node->t == re_node::NEG_LOOKBEHIND) {
-      n.has_neg_lookbehind = true;
-      if (!n.lookbehind_node) {
-        n.lookbehind_node = std::shared_ptr<re_node>(n.parse_tree, node->inner);
-      }
-    }
-  };
-  scan_lookbehind(n.parse_tree.get());
-  
-  // Scan for lookahead
-  std::function<void(re_node*)> scan_lookahead = [&](re_node* node) {
-    if (!node) return;
-    scan_lookahead(node->left);
-    scan_lookahead(node->right);
-    scan_lookahead(node->inner);
-    if (node->t == re_node::LOOKAHEAD) {
-      n.has_lookahead = true;
-      if (!n.lookahead_node) {
-        n.lookahead_node = std::shared_ptr<re_node>(n.parse_tree, node->inner);
-      }
-    }
-    if (node->t == re_node::NEG_LOOKAHEAD) {
-      n.has_neg_lookahead = true;
-      if (!n.neg_lookahead_node) {
-        n.neg_lookahead_node = std::shared_ptr<re_node>(n.parse_tree, node->inner);
-      }
-    }
-  };
-  scan_lookahead(n.parse_tree.get());
-  
-  // Scan for backreferences
-  std::function<void(re_node*)> scan_captures = [&](re_node* node) {
-    if (!node) return;
-    if (node->t == re_node::BACKREF) {
-      n.has_backref = true;
-    }
-    scan_captures(node->left);
-    scan_captures(node->right);
-    scan_captures(node->inner);
-  };
-  scan_captures(n.parse_tree.get());
-
-  // F10c: build the lookaround sub-NFAs once, here, instead of leaving
-  // nfa_match/nfa_search to rebuild them (via build_sub_nfa) on every call.
-  if (n.lookbehind_node) {
-    n.lookbehind_sub_nfa = std::make_shared<nfa>(build_sub_nfa(n.lookbehind_node.get()));
-  }
-  if (n.lookahead_node) {
-    n.lookahead_sub_nfa = std::make_shared<nfa>(build_sub_nfa(n.lookahead_node.get()));
-  }
-  if (n.neg_lookahead_node) {
-    n.neg_lookahead_sub_nfa = std::make_shared<nfa>(build_sub_nfa(n.neg_lookahead_node.get()));
-  }
-
-  return n;
-}
-
-/**
- * @brief Check if a prefix string could still fall within an interval
- * @param prefix Current string prefix
- * @param lo Lower bound of interval (inclusive)
- * @param hi Upper bound of interval (exclusive by default; inclusive if hi_closed)
- * @param hi_closed When true the interval is [lo, hi] — a prefix equal to hi is
- *        still viable (it can yield the string hi itself)
- * @return true if prefix could still lead to a string in the interval
- * Note: the lower bound's open/closed status never affects prefix viability
- * (a prefix equal to lo can always extend to strings above lo), so no lo flag.
- */
-inline bool prefix_in_range(const std::string& prefix, const std::string& lo, const std::string& hi, bool hi_closed = false) {
-  if (lo.empty() && hi.empty()) return true;
-  if (!hi.empty() && (hi_closed ? prefix > hi : prefix >= hi)) return false;
-  if (prefix.size() < lo.size()) {
-    return lo.compare(0, prefix.size(), prefix) <= 0;
-  }
-  if (prefix.size() == lo.size()) {
-    return prefix >= lo;
-  }
-  return true;
-}
-
-/**
- * @brief Test if a regex intersects with a string interval
- * 
- * @param re Regular expression to test
- * @param opt Syntax option (default: ECMAScript)
- * @param lo Lower bound of interval (inclusive)
- * @param hi Upper bound of interval (exclusive)
- * @return true if there exists a string in the intersection, false if no intersection,
- *         std::nullopt if uncertain (partial implementation)
- */
-std::optional<bool> regex_intersects_interval(const std::string& re, const std::string& lo, const std::string& hi,
-                               std::regex_constants::syntax_option_type opt);
-
-// Forward-declared so regex_intersects_interval (below) can delegate its
-// yes/no BFS to the nfa-level function (Phase2 A4); defined later in the
-// file, after struct nfa and its build helpers.
-inline bool nfa_intersects_interval(const nfa& nfa_regex, const std::string& lo, const std::string& hi,
-                                    bool lo_closed = true, bool hi_closed = false);
-
-inline std::optional<bool> regex_intersects_interval(const std::string& re, const std::string& lo, const std::string& hi) {
-  return regex_intersects_interval(re, lo, hi, std::regex::ECMAScript);
-}
-
-/**
- * @brief Evaluate lookbehind at current position
- * @param lookbehind_nfa The NFA for the lookbehind expression
- * @param prefix The prefix string before current position (to test against lookbehind)
- * @param negative If true, this is a negative lookbehind (?<!...)
- * @return true if lookbehind passes
- */
-inline bool eval_lookbehind(const nfa& lookbehind_nfa, const std::string& prefix, bool negative) {
-  // For negative lookbehind with empty prefix: nothing precedes start = PASS
-  // For positive lookbehind with empty prefix: nothing to match = FAIL
-  if (prefix.empty()) {
-    return negative;  // negative=true returns true (pass), negative=false returns false (fail)
-  }
-  
-  std::queue<std::pair<std::set<int>, std::string>> q;
-  std::set<std::pair<std::set<int>, std::string>> visited;
-  
-  std::set<int> start_states = eps_closure(lookbehind_nfa, {lookbehind_nfa.start});
-  q.push({start_states, ""});
-  
-  while (!q.empty()) {
-    auto [states, s] = q.front();
-    q.pop();
-    
-    bool accepting = false;
-    for (int st : states) {
-      if (st >= 0 && st < (int)lookbehind_nfa.states.size() && lookbehind_nfa.states[st].accepting) {
-        accepting = true;
-        break;
-      }
-    }
-    
-    // If the lookbehind pattern accepts this prefix, then:
-    // - Positive lookbehind: passes (returns true)
-    // - Negative lookbehind: fails (returns false)
-    if (accepting && s == prefix) {
-      return !negative;
-    }
-    
-    // If the lookbehind pattern doesn't accept and we're at a longer string than prefix, continue
-    if ((int)s.size() >= (int)prefix.size()) continue;
-    
-    std::set<char> chars_used;
-    for (int st : states) {
-      if (st >= 0 && st < (int)lookbehind_nfa.states.size()) {
-        for (auto& tc : lookbehind_nfa.states[st].trans) {
-          chars_used.insert(tc.first);
-        }
-      }
-    }
-    
-    for (char c : chars_used) {
-      if (s.size() < prefix.size() && c != prefix[s.size()]) continue;
-      if (s.size() >= prefix.size()) continue;
-      
-      std::string next_s = s + c;
-      std::set<int> next_states = move(lookbehind_nfa, states, c);
-      next_states = eps_closure(lookbehind_nfa, next_states);
-      
-      if (next_states.empty()) continue;
-      
-      auto key = std::make_pair(next_states, next_s);
-      if (!visited.count(key)) {
-        visited.insert(key);
-        q.push(key);
-      }
-    }
-  }
-  
-  return negative;
-}
-
-/**
- * @brief Check if character is a word character (alphanumeric or underscore)
- */
-inline bool is_word_char(char c) {
-  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
-}
-
-/**
- * @brief Check if word boundary exists between prev_char and next_char
- * Word boundary: transition between word and non-word character
- */
-inline bool has_word_boundary(char prev_char, char next_char) {
-  bool prev_is_word = is_word_char(prev_char);
-  bool next_is_word = is_word_char(next_char);
-  return prev_is_word != next_is_word;
-}
-
-/**
- * @brief Check if there's a non-word boundary (inside a word or between two non-words)
- */
-inline bool has_nonword_boundary(char prev_char, char next_char) {
-  bool prev_is_word = is_word_char(prev_char);
-  bool next_is_word = is_word_char(next_char);
-  return prev_is_word == next_is_word;
-}
-
-/**
- * @brief Evaluate lookahead at current position
- * @param lookahead_nfa The NFA for the lookahead expression
- * @param current_str The string built so far
- * @param pos Position to evaluate lookahead in the full string being tested
- * @param full_str The full string we're testing against the interval
- * @return true if lookahead matches
- */
-inline bool eval_lookahead(const nfa& lookahead_nfa, const std::string& current_str, size_t pos, const std::string& full_str) {
-  // Try to match the lookahead pattern starting at position 'pos' in full_str
-  // We don't consume characters - we just check if the pattern matches
-  std::string suffix = full_str.substr(pos);
-  
-  // BFS to see if lookahead matches at this position
-  std::queue<std::pair<std::set<int>, std::string>> q;
-  std::set<std::pair<std::set<int>, std::string>> visited;
-  
-  std::set<int> start_states = eps_closure(lookahead_nfa, {lookahead_nfa.start});
-  q.push({start_states, ""});
-  
-  int max_lookahead_len = 20; // Limit lookahead depth
-  
-  while (!q.empty()) {
-    auto [states, s] = q.front();
-    q.pop();
-    
-    // Check if lookahead accepts
-    for (int st : states) {
-      if (st >= 0 && st < (int)lookahead_nfa.states.size() && lookahead_nfa.states[st].accepting) {
-        return true; // Lookahead matched
-      }
-    }
-    
-    if ((int)s.size() >= max_lookahead_len) continue;
-    
-    // Get possible transitions
-    std::set<char> chars_used;
-    for (int st : states) {
-      if (st >= 0 && st < (int)lookahead_nfa.states.size()) {
-        for (auto& tc : lookahead_nfa.states[st].trans) {
-          chars_used.insert(tc.first);
-        }
-      }
-    }
-    
-    for (char c : chars_used) {
-      if (pos + s.size() >= full_str.size()) continue;
-      if (c != full_str[pos + s.size()]) continue;
-      
-      std::string next_s = s + c;
-      std::set<int> next_states = move(lookahead_nfa, states, c);
-      next_states = eps_closure(lookahead_nfa, next_states);
-      
-      if (next_states.empty()) continue;
-      
-      auto key = std::make_pair(next_states, next_s);
-      if (!visited.count(key)) {
-        visited.insert(key);
-        q.push(key);
-      }
-    }
-  }
-  
-  return false;
-}
-
-inline std::optional<bool> regex_intersects_interval(const std::string& re, const std::string& lo, const std::string& hi,
-                               std::regex_constants::syntax_option_type opt) {
-  if (lo >= hi) return false;
-  if (re.empty()) return false;
-  if (opt == 0) opt = std::regex::ECMAScript;
-
-  // Phase2 A4 (P3 item 4): delegate the yes/no search to nfa_intersects_interval
-  // instead of re-implementing an independent copy of its BFS here. The two
-  // functions used to run separate BFS traversals with subtly different
-  // fallback rules for "partial" (unverifiable) regex features -- in
-  // particular, nfa_intersects_interval's has_partial fallback (re_interval.h,
-  // the "Simple path" section) requires the accepting string to be within
-  // [lo,hi), while this function's old fallback did not, for the
-  // backreference case specifically. Reconciling that would mean changing
-  // nfa_intersects_interval's own semantics, which is out of scope here (its
-  // tree.h callers already treat a bare `true` as kleen::U regardless -- see
-  // the plan). So instead of merging the algorithms, this reproduces the
-  // *observable* optional<bool> mapping the old duplicate BFS produced,
-  // derived from every case in re_interval_test.cpp:
-  //
-  //   - Backreferences (\1, \2, ...) are not evaluated by build_nfa at all
-  //     (wired as zero-width); RE_INTERVAL_DOC.md documents the result as
-  //     "any regex with backreferences returns true (maybe semantics)".
-  //     Short-circuit on has_backref before running the BFS.
-  //   - Otherwise, run the real BFS via nfa_intersects_interval. If it found
-  //     an in-range match AND the pattern has (positive or negative)
-  //     lookahead, that match's continuation past the interval can't be
-  //     verified, so downgrade `true` to `nullopt` -- exactly the old code's
-  //     "in_range && has_lookahead -> nullopt" branch. A `false` result
-  //     stays `false`: no candidate string was found in range at all, which
-  //     is unambiguous regardless of lookahead (see A3's re_interval_test.cpp
-  //     comments on the "a(?=b)"/[ac,ad) case for why this is not the same
-  //     kind of uncertainty).
-  try {
-    nfa nfa_regex = regex_to_nfa(re, opt);
-    if (nfa_regex.has_backref) return true;
-    bool r = nfa_intersects_interval(nfa_regex, lo, hi, /*lo_closed=*/true, /*hi_closed=*/false);
-    if (r && (nfa_regex.has_lookahead || nfa_regex.has_neg_lookahead)) return std::nullopt;
-    return r;
-  } catch (...) { return false; }
-}
-
-/**
- * @brief Test if an NFA intersects with a string interval
- * 
- * This is the low-level function that operates directly on an NFA.
- * Useful when you already have an NFA and want to test multiple intervals.
- * 
- * @param nfa_regex The NFA to test
- * @param lo Lower bound of interval (inclusive by default; exclusive if !lo_closed)
- * @param hi Upper bound of interval (exclusive by default; inclusive if hi_closed)
- * @param lo_closed / hi_closed Boundary openness — callers with ±ε-encoded
- *        interval bounds (qtl::interval) must pass these; defaults preserve
- *        the historical [lo, hi) contract
- * @return true if there exists a string in the intersection
- */
-inline bool nfa_intersects_interval(const nfa& nfa_regex, const std::string& lo, const std::string& hi,
-                                    bool lo_closed, bool hi_closed) {
-  // empty hi means +infinity; only skip if interval is genuinely empty
-  // ([lo,hi] with lo==hi is the point lo, non-empty; any open end makes lo==hi empty)
-  if (!hi.empty() && (lo > hi || (lo == hi && !(lo_closed && hi_closed)))) return false;
-
-  // Single membership test for full candidate strings; prefix viability
-  // (prefix_in_range) is separate and only depends on hi_closed.
-  auto in_range_ = [&](const std::string& s) {
-    bool lo_ok = lo.empty() || (lo_closed ? s >= lo : s > lo);
-    bool hi_ok = hi.empty() || (hi_closed ? s <= hi : s < hi);
-    return lo_ok && hi_ok;
-  };
-
-  try {
-    int max_len = std::max(lo.size(), hi.size()) + 10;
-    max_len = std::min(max_len, 50);
-    
-    // Check if we have any lookbehind with LBWrite/LBCheck
-    bool has_lb_instructions = false;
-    for (const auto& st : nfa_regex.states) {
-      if (st.is_lb_write || st.is_lb_check) {
-        has_lb_instructions = true;
-        break;
-      }
-    }
-    
-    // If we have lookbehind instructions, handle them properly during BFS
-    if (has_lb_instructions) {
-      // Build lookbehind NFA from parse tree
-      nfa lookbehind_nfa;
-      bool has_valid_lookbehind = false;
-      if (nfa_regex.lookbehind_node) {
-        std::map<re_node*, std::pair<int, int>> lb_out;
-        build_nfa(nfa_regex.lookbehind_node.get(), lookbehind_nfa, lb_out);
-        if (!lb_out.empty()) {
-          auto [start, accept] = lb_out[nfa_regex.lookbehind_node.get()];
-          lookbehind_nfa.start = start;
-          lookbehind_nfa.set_accepting(accept);
-          has_valid_lookbehind = true;
-        }
-      }
-      
-      std::queue<std::pair<std::set<int>, std::string>> q;
-      std::set<std::pair<std::set<int>, std::string>> visited;
-      
-      std::set<int> start_states = eps_closure(nfa_regex, {nfa_regex.start});
-      q.push({start_states, ""});
-      
-      while (!q.empty()) {
-        auto [cur_states, current_str] = q.front();
-        q.pop();
-        
-        // At each state, check LBCheck constraints and only follow valid paths
-        // We need to filter out states that fail the lookbehind check
-        
-        // First, check if any LBCheck state fails
-        bool lb_check_failed = false;
-        for (int s : cur_states) {
-          if (s >= 0 && s < (int)nfa_regex.states.size() && nfa_regex.states[s].is_lb_check) {
-            int lb_id = nfa_regex.states[s].lb_check_id;
-            bool is_neg = nfa_regex.states[s].lb_check_negated;
-            
-            // The lookbehind checks the prefix before current position
-            // For "cb" with regex (?<!a)b:
-            // - At start, prefix = "" (nothing before position 0)  
-            // - After reading 'c', before reading 'b', prefix = "c"
-            std::string prefix = current_str;
-            
-            bool lb_matched = false;
-            if (has_valid_lookbehind) {
-              // Check if lookbehind pattern matches the prefix
-              lb_matched = eval_lookbehind(lookbehind_nfa, prefix, is_neg);
-            }
-            
-            bool passed = is_neg ? !lb_matched : lb_matched;
-            if (!passed) {
-              lb_check_failed = true;
-              break;
-            }
-          }
-        }
-        
-        if (lb_check_failed) {
-          // This path fails the lookbehind check - skip it
-          continue;
-        }
-        
-        // Check for start anchor
-        bool has_start_anchor = false;
-        for (int s : cur_states) {
-          if (s >= 0 && s < (int)nfa_regex.states.size() && nfa_regex.states[s].is_start_anchor) {
-            has_start_anchor = true;
-            break;
-          }
-        }
-        
-        // Check for end anchor
-        bool has_end_anchor = false;
-        for (int s : cur_states) {
-          if (s >= 0 && s < (int)nfa_regex.states.size() && nfa_regex.states[s].is_end_anchor) {
-            has_end_anchor = true;
-            break;
-          }
-        }
-        
-        // Check if accepting
-        bool accepting = false;
-        for (int s : cur_states) {
-          if (s >= 0 && s < (int)nfa_regex.states.size() && nfa_regex.states[s].accepting) {
-            accepting = true;
-            break;
-          }
-        }
-        
-        if (accepting) {
-          bool in_range = in_range_(current_str);
-
-          if (in_range) {
-            bool can_accept = true;
-            if (has_start_anchor && !current_str.empty()) can_accept = false;
-            if (can_accept) {
-              return true;
-            }
-          } else if (nfa_regex.has_partial) {
-            // With partial, accept any accepting state BUT check negative lookbehind first
-            bool can_accept = true;
-            if (nfa_regex.has_neg_lookbehind && has_valid_lookbehind) {
-              std::string lb_prefix = current_str.empty() ? "" : current_str.substr(0, current_str.size() - 1);
-              can_accept = can_accept && eval_lookbehind(lookbehind_nfa, lb_prefix, true);
-            }
-            if (can_accept && (!has_start_anchor || current_str.empty())) {
-              return true;
-            }
-          }
-        }
-        
-        // For negative lookbehind at start (empty prefix): it should PASS
-        // because nothing precedes the start, so negative lookbehind is satisfied
-        // We only need to skip if we have character transitions that might fail
-        
-        // Check if we have only negative lookbehind at start (no character transitions yet)
-        bool has_char_transitions = false;
-        for (int s : cur_states) {
-          if (s >= 0 && s < (int)nfa_regex.states.size() && !nfa_regex.states[s].trans.empty()) {
-            has_char_transitions = true;
-            break;
-          }
-        }
-        
-        // If no character transitions yet, the negative lookbehind check happens
-        // when we first read a character. The prefix at that point is what we check.
-        
-        if ((int)current_str.size() >= max_len) continue;
-        
-        std::set<char> chars_used;
-        for (int s : cur_states) {
-          if (s >= 0 && s < (int)nfa_regex.states.size()) {
-            for (auto& tc : nfa_regex.states[s].trans) {
-              chars_used.insert(tc.first);
-            }
-          }
-        }
-        
-        for (char c : chars_used) {
-          std::string next_str = current_str + c;
-          
-          if (!prefix_in_range(next_str, lo, hi, hi_closed)) continue;
-
-          // For negative lookbehind: when we read a character, check that lookbehind doesn't match
-          // This handles the case where NEG_LOOKBEHIND's LBCheck is in epsilon closure from start
-          // by checking it at the FIRST character transition instead
-          bool neg_lb_ok = true;
-          if (nfa_regex.has_neg_lookbehind && has_valid_lookbehind && !current_str.empty()) {
-            // When reading the FIRST character after the lookbehind position,
-            // check that negative lookbehind is satisfied
-            // For "bb", when reading first 'b' (position 0), check if (?<!a) is satisfied
-            // The prefix to check is the character before current position (position 0)
-            std::string prefix = current_str.substr(0, current_str.size() - 1);
-            bool lb_matched = eval_lookbehind(lookbehind_nfa, prefix, false);
-            neg_lb_ok = !lb_matched; // For negative lookbehind: must NOT have matched
-          }
-          if (!neg_lb_ok) continue;
-          
-          std::set<int> next_states = move(nfa_regex, cur_states, c);
-          next_states = eps_closure(nfa_regex, next_states);
-          
-          if (next_states.empty()) continue;
-          
-          auto key = std::make_pair(next_states, next_str);
-          if (!visited.count(key)) {
-            visited.insert(key);
-            q.push(key);
-          }
-        }
-      }
-      
-      return false;
-    }
-    
-    // Simple path without lookbehind instructions (old code)
-    // Build lookbehind NFA if needed
-    nfa lookbehind_nfa;
-    bool has_valid_lookbehind = false;
-    if ((nfa_regex.has_lookbehind || nfa_regex.has_neg_lookbehind) && nfa_regex.lookbehind_node) {
-      std::map<re_node*, std::pair<int, int>> lb_out;
-      build_nfa(nfa_regex.lookbehind_node.get(), lookbehind_nfa, lb_out);
-      if (!lb_out.empty()) {
-        auto [start, accept] = lb_out[nfa_regex.lookbehind_node.get()];
-        lookbehind_nfa.start = start;
-        lookbehind_nfa.set_accepting(accept);
-        has_valid_lookbehind = true;
-      }
-    }
-    
-    std::queue<std::pair<std::set<int>, std::string>> q;
-    std::set<std::pair<std::set<int>, std::string>> visited;
-    
-    std::set<int> start_states = eps_closure(nfa_regex, {nfa_regex.start});
-    q.push({start_states, ""});
-    
-    while (!q.empty()) {
-      auto [cur_states, current_str] = q.front();
-      q.pop();
-      
-      // Check for start anchor: only match if we're at position 0 (empty string)
-      bool at_start = current_str.empty();
-      
-      // Check for end anchor: only match if no more characters can be added that are in range
-      bool at_end = false;
-      if (!hi.empty()) {
-        at_end = (!hi.empty() && current_str >= hi);
-      } else if (!lo.empty() && current_str.size() >= lo.size()) {
-        at_end = (current_str.size() > lo.size());
-      }
-      
-      bool accepting = false;
-      for (int s : cur_states) {
-        if (s >= 0 && s < (int)nfa_regex.states.size() && nfa_regex.states[s].accepting) {
-          accepting = true;
-          break;
-        }
-      }
-      
-      // Check for start anchor (^) - only valid at position 0 (empty string)
-      bool has_start_anchor = false;
-      for (int s : cur_states) {
-        if (s >= 0 && s < (int)nfa_regex.states.size() && nfa_regex.states[s].is_start_anchor) {
-          has_start_anchor = true;
-          break;
-        }
-      }
-      
-      // Check for end anchor ($)
-      bool has_end_anchor = false;
-      for (int s : cur_states) {
-        if (s >= 0 && s < (int)nfa_regex.states.size() && nfa_regex.states[s].is_end_anchor) {
-          has_end_anchor = true;
-          break;
-        }
-      }
-      
-      if (accepting) {
-        if (!nfa_regex.has_partial) {
-          if (in_range_(current_str)) {
-            bool can_accept = true;
-            if (has_start_anchor && !current_str.empty()) can_accept = false;
-            // Check lookbehind
-            if (can_accept && nfa_regex.has_lookbehind && has_valid_lookbehind) {
-              can_accept = eval_lookbehind(lookbehind_nfa, current_str, false);
-            }
-            // Check negative lookbehind
-            // For (?<!a)b, at accepting state we need to check the prefix BEFORE the final character
-            // because that's what the lookbehind is applied to
-            if (can_accept && nfa_regex.has_neg_lookbehind && has_valid_lookbehind) {
-              // For negative lookbehind, check prefix before current position
-              // The lookbehind applies to the position where the main pattern matches
-              // For "cb" with (?<!a)b: current_str="cb", lookbehind applies at position 1 (before 'b')
-              // So prefix should be current_str.substr(0, current_str.size() - 1) = "c"
-              std::string lb_prefix = current_str.empty() ? "" : current_str.substr(0, current_str.size() - 1);
-              // eval_lookbehind with negative=true returns 1 if PASS (prefix doesn't match pattern)
-              // so can_accept should be ANDed with eval_lookbehind
-              can_accept = can_accept && eval_lookbehind(lookbehind_nfa, lb_prefix, true);
-            }
-            if (can_accept) {
-              return true;
-            }
-          }
-        } else {
-          // With partial features, check for definite in-range match OR "maybe" match
-          // Check lookbehind first
-          bool can_accept = true;
-          if (nfa_regex.has_lookbehind && has_valid_lookbehind) {
-            can_accept = eval_lookbehind(lookbehind_nfa, current_str, false);
-          }
-            if (nfa_regex.has_neg_lookbehind && has_valid_lookbehind) {
-              // For negative lookbehind, check prefix before current position
-              std::string lb_prefix = current_str.empty() ? "" : current_str.substr(0, current_str.size() - 1);
-              can_accept = can_accept && eval_lookbehind(lookbehind_nfa, lb_prefix, true);
-            }
-          // Only accept if also in the interval range
-          bool in_range = in_range_(current_str);
-          if (can_accept && in_range && (!has_start_anchor || current_str.empty())) {
-            return true;
-          }
-        }
-      }
-      
-      // If we have an end anchor, we shouldn't continue exploring
-      if (has_end_anchor) continue;
-      
-      if ((int)current_str.size() >= max_len) continue;
-      
-      std::set<char> chars_used;
-      for (int s : cur_states) {
-        if (s >= 0 && s < (int)nfa_regex.states.size()) {
-          for (auto& tc : nfa_regex.states[s].trans) {
-            chars_used.insert(tc.first);
-          }
-        }
-      }
-      
-      for (char c : chars_used) {
-        std::string next_str = current_str + c;
-        
-        if (!prefix_in_range(next_str, lo, hi, hi_closed)) continue;
-
-        // Check negative lookbehind at transition for single-char matches
-        // For (?<!a)b with current_str="b", we're matching 'b' at position 0
-        // Need to check that prefix (nothing) doesn't match 'a'
-        if (nfa_regex.has_neg_lookbehind && has_valid_lookbehind && current_str.empty()) {
-          // At the first character of a single-char match, check negative lookbehind
-          // with empty prefix (nothing precedes position 0)
-          bool lb_pass = eval_lookbehind(lookbehind_nfa, "", true);
-          if (!lb_pass) continue;
-        }
-        
-        std::set<int> next_states = move(nfa_regex, cur_states, c);
-        next_states = eps_closure(nfa_regex, next_states);
-        
-        if (next_states.empty()) continue;
-        
-        auto key = std::make_pair(next_states, next_str);
-        if (!visited.count(key)) {
-          visited.insert(key);
-          q.push(key);
-        }
-      }
-    }
-    
-    return false;
-  } catch (...) { return false; }
-}
-
-// Build a helper NFA from a parse-tree node stored inside a parent NFA.
-inline nfa build_sub_nfa(re_node* node) {
-  nfa out;
-  if (!node) return out;
-  std::map<re_node*, std::pair<int,int>> map;
-  build_nfa(node, out, map);
-  if (!map.empty()) {
-    auto [s, a] = map[node];
-    out.start = s;
-    out.set_accepting(a);
+    if( pass ) todo.push_back(in.x);
   }
   return out;
 }
 
-// nfa_match: full-string match (like std::regex_match — the whole string must match)
-inline bool nfa_match(const nfa& n, const std::string& str) {
-  // F10c: sub-NFAs are built once by regex_to_nfa and referenced here,
-  // rather than rebuilt (via build_sub_nfa) on every match call.
-  static const nfa empty_sub_nfa_;
-  const nfa& lb_nfa  = n.lookbehind_sub_nfa     ? *n.lookbehind_sub_nfa     : empty_sub_nfa_;
-  const nfa& la_nfa  = n.lookahead_sub_nfa      ? *n.lookahead_sub_nfa      : empty_sub_nfa_;
-  const nfa& nla_nfa = n.neg_lookahead_sub_nfa  ? *n.neg_lookahead_sub_nfa  : empty_sub_nfa_;
+inline std::vector<int> step(const program &p, const std::vector<int> &states, unsigned char c){
+  std::vector<int> out;
+  for( int pc : states ){
+    if( p[pc].t==instruction::CHAR && p[pc].set[c] ) out.push_back(p[pc].x);
+  }
+  return out;
+}
 
-  std::set<int> cur = eps_closure(n, {n.start});
+inline bool accepts(const program &p, const std::vector<int> &states){
+  return std::any_of(states.begin(), states.end(), [&](int pc){ return p[pc].t==instruction::MATCH; });
+}
 
-  for (size_t i = 0; i <= str.size(); ++i) {
-    if (n.has_lookbehind || n.has_neg_lookbehind) {
-      std::set<int> filtered;
-      std::string prefix = str.substr(0, i);
-      for (int s : cur) {
-        if (s < 0 || s >= (int)n.states.size()) { filtered.insert(s); continue; }
-        if (n.states[s].is_lb_check &&
-            !eval_lookbehind(lb_nfa, prefix, n.states[s].lb_check_negated)) continue;
-        filtered.insert(s);
-      }
-      cur = filtered;
+// One match of one subject. Look-behinds are worked out for every position in a
+// single pass and remembered. Look-aheads run from each position they are asked
+// at, which can add up to quadratic work, so lookaround work is limited.
+struct subject {
+  const compiled &c;
+  const std::string &s;
+  std::map<int, std::vector<char>> behind; // program -> does it end at position i?
+  long work = 0;
+  static constexpr long work_limit = 5000000;
+};
+
+inline bool lookaround_holds(subject &on, const node &n, size_t i);
+
+// Run program `which` from `start`, calling ended(i) wherever a match ends;
+// stops with true when ended does. unanchored: a match may also start later.
+inline bool run(subject &on, int which, size_t start, bool unanchored, const std::function<bool(size_t)> &ended){
+  const program &p = on.c.programs[which];
+  const std::string &s = on.s;
+  std::vector<int> states{0};
+  for( size_t i=start; i<=s.size(); ++i ){
+    if( which>0 && (on.work += (long)p.size()) > subject::work_limit ){
+      throw std::runtime_error("regex: lookaround search too large");
     }
-    if (cur.empty()) return false;
-
-    if (i == str.size()) {
-      for (int s : cur) {
-        if (s < 0 || s >= (int)n.states.size() || !n.states[s].accepting) continue;
-        if (n.has_lookahead  && n.lookahead_node     && !eval_lookahead(la_nfa,  str, i, str)) continue;
-        if (n.has_neg_lookahead && n.neg_lookahead_node &&  eval_lookahead(nla_nfa, str, i, str)) continue;
-        return true;
-      }
-      return false;
-    }
-    cur = move(n, cur, str[i]);
-    cur = eps_closure(n, cur);
+    if( unanchored && i>start ) states.push_back(0);
+    const position at{ i ? (unsigned char)s[i-1] : -1, i<s.size() ? (unsigned char)s[i] : -1,
+                       [&](const node &n){ return lookaround_holds(on, n, i); } };
+    const std::vector<int> now = closure(p, states, at);
+    if( accepts(p, now) && ended(i) ) return true;
+    if( i==s.size() ) break;
+    states = step(p, now, (unsigned char)s[i]);
+    if( states.empty() && !unanchored ) break;
   }
   return false;
 }
 
-// nfa_search: substring match (like std::regex_search — pattern may match anywhere)
-// Respects ^ (only tries from position 0) and $ (only accepts at end of string).
-inline bool nfa_search(const nfa& n, const std::string& str) {
-  // F10c: sub-NFAs are built once by regex_to_nfa and referenced here,
-  // rather than rebuilt (via build_sub_nfa) on every search call.
-  static const nfa empty_sub_nfa_;
-  const nfa& lb_nfa  = n.lookbehind_sub_nfa     ? *n.lookbehind_sub_nfa     : empty_sub_nfa_;
-  const nfa& la_nfa  = n.lookahead_sub_nfa      ? *n.lookahead_sub_nfa      : empty_sub_nfa_;
-  const nfa& nla_nfa = n.neg_lookahead_sub_nfa  ? *n.neg_lookahead_sub_nfa  : empty_sub_nfa_;
+inline bool lookaround_holds(subject &on, const node &n, size_t i){
+  bool found = false;
+  if( n.behind ){ // some substring ending here
+    auto at = on.behind.find(n.program);
+    if( at==on.behind.end() ){
+      std::vector<char> ends(on.s.size()+1, 0);
+      run(on, n.program, 0, true, [&](size_t e){ ends[e] = 1; return false; });
+      at = on.behind.emplace(n.program, std::move(ends)).first;
+    }
+    found = at->second[i];
+  }else{
+    found = run(on, n.program, i, false, [](size_t){ return true; });
+  }
+  return found != n.negate;
+}
 
-  for (size_t start = 0; start <= str.size(); ++start) {
-    if (n.has_start_anchor && start != 0) break;
+// ---- backtracking, for back-references only ---------------------------------
+class backtracker {
+  using cont = std::function<bool(size_t)>;
+  const std::string &s;
+  std::vector<std::pair<long,long>> captures;
+  long steps = 0;
+  int depth = 0;
 
-    std::set<int> cur = eps_closure(n, {n.start});
+  bool word_at(size_t i) const { return i<s.size() && is_word((unsigned char)s[i]); }
 
-    for (size_t i = start; i <= str.size(); ++i) {
-      if (n.has_lookbehind || n.has_neg_lookbehind) {
-        std::set<int> filtered;
-        std::string prefix = str.substr(0, i);
-        for (int s : cur) {
-          if (s < 0 || s >= (int)n.states.size()) { filtered.insert(s); continue; }
-          if (n.states[s].is_lb_check &&
-              !eval_lookbehind(lb_nfa, prefix, n.states[s].lb_check_negated)) continue;
-          filtered.insert(s);
-        }
-        cur = filtered;
+  bool sequence(const node &n, size_t k, size_t pos, const cont &then){
+    if( k==n.kids.size() ) return then(pos);
+    return match(*n.kids[k], pos, [&](size_t e){ return sequence(n, k+1, e, then); });
+  }
+  bool repeat(const node &n, int count, size_t pos, const cont &then){
+    auto again = [&](){
+      if( n.max>=0 && count>=n.max ) return false;
+      const auto saved = captures;
+      clear_captures(*n.kids[0]); // each iteration starts with its groups unset
+      const bool ok = match(*n.kids[0], pos, [&](size_t e){
+        if( e==pos && count>=n.min ) return false; // no progress
+        return repeat(n, count+1, e, then);
+      });
+      if( !ok ) captures = saved;
+      return ok;
+    };
+    if( count<n.min ) return again();
+    if( n.lazy ) return then(pos) || again();
+    return again() || then(pos);
+  }
+  void clear_captures(const node &n){
+    if( n.t==node::GROUP ) captures[n.group] = {-1,-1};
+    for( auto &k : n.kids ) clear_captures(*k);
+  }
+
+public:
+  backtracker(const std::string &subject, int groups) : s(subject), captures(groups+1, {-1,-1}) {}
+
+  bool match(const node &n, size_t pos, const cont &then){
+    // the depth limit protects the native stack
+    if( ++steps > 500000 || depth > 1000 ) throw std::runtime_error("regex: back-reference search too large");
+    ++depth;
+    bool ok = false;
+    switch( n.t ){
+    case node::SET: ok = pos<s.size() && n.set[(unsigned char)s[pos]] && then(pos+1); break;
+    case node::CAT: ok = sequence(n, 0, pos, then); break;
+    case node::ALT:
+      for( auto &k : n.kids ){ if( (ok = match(*k, pos, then)) ) break; }
+      break;
+    case node::GROUP:
+      ok = match(*n.kids[0], pos, [&](size_t e){
+        const auto old = captures[n.group];
+        captures[n.group] = {(long)pos, (long)e};
+        if( then(e) ) return true;
+        captures[n.group] = old;
+        return false;
+      });
+      break;
+    case node::BACKREF: {
+      const auto [a, b] = captures[n.group];
+      if( a<0 ){ ok = then(pos); break; } // an unset group matches the empty string
+      const size_t len = (size_t)(b-a);
+      ok = pos+len<=s.size() && s.compare(pos, len, s, (size_t)a, len)==0 && then(pos+len);
+    } break;
+    case node::REPEAT: ok = repeat(n, 0, pos, then); break;
+    case node::LOOK: {
+      const auto saved = captures;
+      bool found = false;
+      if( n.behind ){
+        for( size_t j=pos+1; j-- > 0 && !found; ) found = match(*n.kids[0], j, [&](size_t e){ return e==pos; });
+      }else{
+        found = match(*n.kids[0], pos, [](size_t){ return true; });
       }
-      if (cur.empty()) break;
+      if( n.negate || !found ) captures = saved;
+      ok = found!=n.negate && then(pos);
+      if( !ok ) captures = saved;
+    } break;
+    case node::BOL: ok = pos==0 && then(pos); break;
+    case node::EOL: ok = pos==s.size() && then(pos); break;
+    case node::WORDB: ok = ((pos>0 && word_at(pos-1)) != word_at(pos)) != n.negate && then(pos); break;
+    }
+    --depth;
+    return ok;
+  }
+};
 
-      for (int s : cur) {
-        if (s < 0 || s >= (int)n.states.size() || !n.states[s].accepting) continue;
-        if (n.has_end_anchor && i != str.size()) continue;
-        if (n.has_lookahead  && n.lookahead_node     && !eval_lookahead(la_nfa,  str, i, str)) continue;
-        if (n.has_neg_lookahead && n.neg_lookahead_node &&  eval_lookahead(nla_nfa, str, i, str)) continue;
-        return true;
-      }
+// ---- is there a matching string inside a range? -----------------------------
+// Depth-first over prefixes, following the automaton. Only prefixes of a bound
+// need the string itself; any other live prefix lies strictly inside the range,
+// so from there only the automaton matters. Lookarounds are assumed to hold and
+// back-references to match anything, which can only add matches: a "no" stands.
+class range_search {
+  const program &p;
+  const std::string &lo, &hi;
+  const bool lo_closed, hi_closed, hi_unbounded;
+  std::set<std::pair<std::vector<int>, bool>> seen; // (states, previous byte is a word byte)
+  static constexpr size_t budget = 2000;
 
-      if (i == str.size()) break;
-      cur = move(n, cur, str[i]);
-      cur = eps_closure(n, cur);
+  static position between(int before, int after){
+    return position{before, after, [](const node&){ return true; }};
+  }
+  bool in_range(const std::string &w) const {
+    if( lo_closed ? w<lo : w<=lo ) return false;
+    return hi_unbounded || (hi_closed ? w<=hi : w<hi);
+  }
+  // successors of `states` for each byte; the closure depends on the byte only
+  // through whether it is a word byte
+  void successors(const std::vector<int> &states, int before,
+                  const std::function<bool(int, std::vector<int>)> &f){
+    const std::vector<int> word = closure(p, states, between(before, 'a'));
+    const std::vector<int> other = closure(p, states, between(before, ' '));
+    for( int c=0; c<256; ++c ){
+      std::vector<int> next = step(p, is_word((unsigned char)c) ? word : other, (unsigned char)c);
+      if( next.empty() ) continue;
+      std::sort(next.begin(), next.end());
+      if( !f(c, std::move(next)) ) return;
     }
   }
-  return false;
+  // can a match be completed from here at all?
+  bool reachable(std::vector<int> states, int before){
+    std::vector<std::pair<std::vector<int>, int>> todo{{std::move(states), before}};
+    while( !todo.empty() ){
+      auto [now, prev] = std::move(todo.back());
+      todo.pop_back();
+      if( !seen.insert({now, prev>=0 && is_word((unsigned char)prev)}).second ) continue;
+      if( seen.size()>budget ) return true; // cannot rule it out
+      if( accepts(p, closure(p, now, between(prev, -1))) ) return true;
+      successors(now, prev, [&](int c, std::vector<int> next){ todo.push_back({std::move(next), c}); return true; });
+    }
+    return false;
+  }
+
+public:
+  range_search(const program &prog, const std::string &l, const std::string &h, bool lc, bool hc)
+    : p(prog), lo(l), hi(h), lo_closed(lc), hi_closed(hc), hi_unbounded(h.empty() && !hc) {}
+
+  bool may_match(){
+    // a wrapping range is not handled: it cannot be ruled out
+    if( !hi_unbounded && hi<lo ) return true;
+    struct item { std::string prefix; std::vector<int> states; int before; };
+    std::vector<item> todo{{"", {0}, -1}};
+    while( !todo.empty() ){
+      item at = std::move(todo.back());
+      todo.pop_back();
+      if( in_range(at.prefix) && accepts(p, closure(p, at.states, between(at.before, -1))) ) return true;
+      bool found = false;
+      successors(at.states, at.before, [&](int c, std::vector<int> next){
+        std::string w = at.prefix + (char)c;
+        const bool along_lo = w.size()<=lo.size() && lo.compare(0, w.size(), w)==0;
+        const bool along_hi = !hi_unbounded && w.size()<=hi.size() && hi.compare(0, w.size(), w)==0;
+        if( along_lo || along_hi ){
+          todo.push_back({std::move(w), std::move(next), c});
+        }else if( w>lo && (hi_unbounded || w<hi) ){
+          found = reachable(std::move(next), c);
+        }
+        return !found;
+      });
+      if( found ) return true;
+    }
+    return false;
+  }
+};
+
+} // namespace rx
+
+// A compiled pattern. Copies share the compiled form.
+struct nfa {
+  std::shared_ptr<const rx::compiled> c;
+};
+
+inline nfa regex_to_nfa(const std::string &re, std::regex_constants::syntax_option_type opt){
+  auto c = std::make_shared<rx::compiled>();
+  rx::parser p(re, opt);
+  c->root = p.parse();
+  c->groups = p.groups;
+  rx::compiler build(*c);
+  return nfa{c};
+}
+
+inline nfa regex_to_nfa(const std::string &re){
+  return regex_to_nfa(re, std::regex::ECMAScript);
+}
+
+// The whole of str matches.
+inline bool nfa_match(const nfa &n, const std::string &str){
+  if( !n.c ) return false;
+  if( n.c->backrefs ){
+    rx::backtracker b(str, n.c->groups);
+    return b.match(*n.c->root, 0, [&](size_t e){ return e==str.size(); });
+  }
+  rx::subject on{*n.c, str, {}, 0};
+  return rx::run(on, 0, 0, false, [&](size_t e){ return e==str.size(); });
+}
+
+// Some substring of str matches.
+inline bool nfa_search(const nfa &n, const std::string &str){
+  if( !n.c ) return false;
+  if( n.c->backrefs ){
+    for( size_t start=0; start<=str.size(); ++start ){
+      rx::backtracker b(str, n.c->groups);
+      if( b.match(*n.c->root, start, [](size_t){ return true; }) ) return true;
+    }
+    return false;
+  }
+  rx::subject on{*n.c, str, {}, 0};
+  return rx::run(on, 0, 0, true, [](size_t){ return true; });
+}
+
+// false: no string in the range matches the whole pattern. true: one may.
+// An empty hi with hi_closed false means no upper bound; lo "" closed means no
+// lower bound.
+inline bool nfa_intersects_interval(const nfa &n, const std::string &lo, const std::string &hi,
+                                    bool lo_closed = true, bool hi_closed = false){
+  if( !n.c ) return true;
+  rx::range_search search(n.c->programs[0], lo, hi, lo_closed, hi_closed);
+  return search.may_match();
+}
+
+// For [lo, hi): false if nothing can match, true if something does, nullopt if
+// it cannot be told (lookarounds, back-references, or an invalid pattern).
+inline std::optional<bool> regex_intersects_interval(const std::string &re, const std::string &lo, const std::string &hi,
+                                                     std::regex_constants::syntax_option_type opt){
+  try{
+    const nfa n = regex_to_nfa(re, opt);
+    if( !nfa_intersects_interval(n, lo, hi) ) return false;
+    if( n.c->backrefs || n.c->lookaround ) return std::nullopt;
+    return true;
+  }catch( const std::exception & ){
+    return std::nullopt;
+  }
+}
+
+inline std::optional<bool> regex_intersects_interval(const std::string &re, const std::string &lo, const std::string &hi){
+  return regex_intersects_interval(re, lo, hi, std::regex::ECMAScript);
 }
 
 } // namespace qtl

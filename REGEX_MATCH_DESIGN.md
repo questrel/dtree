@@ -67,6 +67,9 @@ matches. The exact approach (below) handles this.
 
 ### Exact approach: product automaton emptiness test (deferred)
 
+> **Implemented 2026-12-14** in `re_and/re_interval.h` (`range_search`), when the
+> engine was rewritten.
+
 Build a product NFA of:
 1. **Regex NFA** (Thompson construction from the pattern)
 2. **Range automaton** for `[lo, hi]` (5-state DFA: BOTH, LO_ONLY, HI_ONLY, FREE, REJECT)
