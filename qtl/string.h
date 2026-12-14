@@ -804,7 +804,9 @@ public:
     ret.c=0;
     return ret;
   }
-  operator std::string() const {
+  // Converting DECODES. explicit, so that passing a lex::string where bytes are
+  // wanted cannot do that silently; use _string() for the encoded bytes.
+  explicit operator std::string() const {
     /**/NOTRACE( std::cerr << __PRETTY_FUNCTION__ << " " << __LINE__ << std::endl;)
     std::string ret;
     for( const auto& i:/*std::as_const*/(*this) ){
@@ -823,7 +825,7 @@ class raw:public string{
     _opt=s;
     _this=std::string_view(_opt->data(),_opt->size());
   }
-  operator std::string(){
+  explicit operator std::string(){
     return *_opt;
   }
 }; // end class lex::raw
@@ -969,13 +971,13 @@ if( argc==1 || argv[1][0] == '<' ){
     NOTRACE( std::cout << qtl::visible(i) << std::endl; )
     lex::string q=i;
     NOTRACE( std::cout << "q=" << qtl::visible(q._this) << std::endl; )
-    std::string s=q;
+    std::string s=(std::string)q;
     NOTRACE( std::cout << "s=" << qtl::visible(s) << std::endl; )
     NOTRACE( std::cout << qtl::visible(s) << " = " << qtl::visible(q._this) << std::endl; )
     if( s!=i ){
       std::cout << qtl::visible(s) << " != " << qtl::visible(i) << std::endl;
       q=i;
-      s=q;
+      s=(std::string)q;
     }
     assert( s==i );
     // std::cout << std::endl;

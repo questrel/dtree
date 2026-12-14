@@ -1173,10 +1173,10 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
        NOTRACE( std::cerr << *this << '\n'; )
 	 if( NOTRACE(1+)0 ){
 	   std::string b=(std::string)*buf;
-	   std::string s2=(lex_t)*this;
+	   std::string s2=(std::string)(lex_t)*this;
            if( s2!=b ){
 	     std::cerr << "*this" << *this << '\n';
-             std::cerr << "buf:" << qtl::visible(*buf) <<  '\n'; 
+             std::cerr << "buf:" << qtl::visible((std::string)*buf) <<  '\n'; 
 	     std::cerr << "s2:" << qtl::visible(s2) << '\n';
            }
 	   assert(s2==(std::string)*buf);
