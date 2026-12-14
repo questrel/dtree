@@ -354,7 +354,7 @@ Testing `e` itself dropped matching rows for arithmetic and function predicates.
 3198 preserves the flattened `for(auto r : ...) co_yield r` form that was used as a
 workaround when the std20 generator was broken. The comment explains the history.
 
-`dedup_search(lattice, path, expr)` → `recursive_generator<row>`: the outermost
+`dedup_search(lattice, path, expr, prefix)` → `recursive_generator<row>`: drops rows that do not begin with the handle's `prefix` (the traversal ignores it; 2026-12-13). It is the outermost
 query entry point (takes `path`/`optexpr` by value — C2a); wraps `search_vertex`,
 filters duplicates via an `unordered_set` of the rows' canonical encoded bytes
 (F11 short-term; memory still O(distinct results) — canonical-path traversal,

@@ -275,6 +275,7 @@ template<typename R>
       auto i   = pref.begin();
 	if( !prefix().empty() ){ NOTRACE( std::cerr << "*prefix().begin()=" << *(prefix().begin()) << '\n'; ) }
 	if( !pref.empty() ){ NOTRACE( std::cerr << "*pref.begin()=" << *i << '\n'; ) }
+	if( (p).size() < pref.size() ){ return false; } // shorter than the prefix
       auto r   = (p).begin();
       if( !(p).empty() ){ NOTRACE( std::cerr << "*row.begin()=" << *r << '\n'; ) }
       while( i != pref.end()

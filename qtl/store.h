@@ -50,7 +50,8 @@ struct traversal_stats {
   inline static unsigned long vertices_pruned = 0;
   // search_leaf() considered a row (called satisfies() on it).
   inline static unsigned long leaf_rows_evaluated = 0;
-  // search_leaf() row satisfied the predicate and was co_yield-ed.
+  // search_leaf() row satisfied the predicate and was co_yield-ed (before
+  // dedup_search drops duplicates and rows outside the handle's prefix).
   inline static unsigned long rows_yielded = 0;
   static void reset(){
     vertices_visited = 0;
@@ -1779,7 +1780,7 @@ freed by thread T0 here:
 	 //	 return( search_vertex(*B.l,{},B.predicate.expr()).begin() );
        }
 #endif
-       iterator(const lval *b,const lattice &l,const path &p,const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e):B(b),base_coro(std::in_place,dedup_search(l,p,e)),base_it(base_coro::value().begin()){
+       iterator(const lval *b,const lattice &l,const path &p,const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e):B(b),base_coro(std::in_place,dedup_search(l,p,e,b->predicate.prefix())),base_it(base_coro::value().begin()){
 	 TRACE( std::cerr << 
 		__PRETTY_FUNCTION__ << "(" << b << "," /* << p */ << ")" <<  "\n"; )
 	   TRACE( std::cerr << "m_promise=" << base_coro::value().m_promise << "\n"; )
@@ -2023,7 +2024,9 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
   // (lval::begin() constructs it with a `{}` temporary path); the frame must
   // own its inputs. `l` stays by reference: the store's lattice member
   // outlives every query generator. See search_vertex's comment.
-  static recursive_generator<qtl::row> dedup_search(const lattice &l, path p, qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> e){
+  // `prefix`: only rows that begin with it are in view. The search itself does
+  // not look at it, so every row is checked here (by value: coroutine param).
+  static recursive_generator<qtl::row> dedup_search(const lattice &l, path p, qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> e, qtl::row prefix){
     // F11 short-term: the lattice is a DAG (see CODEBASE_GUIDE.md), so the
     // same row can be reached via more than one path, making dedup
     // necessary for correctness -- but a std::set<qtl::row> holds a full
@@ -2039,6 +2042,7 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
     std::unordered_set<std::string> seen;
     const auto re = e.range_form(); // what interior vertices are tested against
     for( auto r : search_vertex(l,p,e,re) ){
+      if( r.size() < prefix.size() || !std::equal(prefix.begin(), prefix.end(), r.begin()) ){ continue; }
       std::string encoded = (std::string)(lex::string)r;
       if( seen.insert(encoded).second ) co_yield r;
     }
@@ -3469,6 +3473,77 @@ using namespace lex::literals;
       qtl::traversal_stats::print(std::cerr);
       assert(qtl::traversal_stats::vertices_pruned > 0);
       std::cerr << "§45 C2c exact pruning test PASSED (" << preds.size() << " predicates)\n";
+    }
+
+    // §46 a handle's prefix restricts it: queries (and so SQL FROM, and SQL
+    // DELETE, which deletes what a query returns) must not see other prefixes.
+    // Also checks insert and delete after adaptive splits.
+    {
+      qtl::store s46;
+      auto row = [](std::initializer_list<std::string> v){
+        qtl::row r; for( auto const &x:v ){ r.push_back(lex::scalar(x)); } return r;
+      };
+      auto pre = [&](std::initializer_list<std::string> v){
+        std::vector<lex::scalar> p; for( auto const &x:v ){ p.push_back(lex::scalar(x)); } return p;
+      };
+      const std::vector<lex::scalar> all;
+      int f46 = 0;
+      auto expect = [&](const char *what, qtl::store::lval h, const std::set<qtl::row> &want){
+        std::set<qtl::row> got;
+        for( auto r : h ){ got.insert(r); }
+        if( got != want ){
+          ++f46;
+          std::cerr << "§46 FAIL " << what << ": want " << want.size() << " rows, got " << got.size() << "\n";
+        }
+      };
+      std::set<qtl::row> a, b;
+      for( char c='a'; c<='m'; ++c ){
+        for( char d='a'; d<='e'; ++d ){
+          a.insert(row({"t46a", std::string{c,d}}));
+          b.insert(row({"t46b", std::string{c,d}}));
+        }
+      }
+      for( auto const &r:a ){ s46[all] = r; }
+      for( auto const &r:b ){ s46[all] = r; }
+      s46[all] = row({"t46"}); // shorter than any two-element prefix
+      auto col1 = qtl::expr(qtl::op::column, std::string("1"));
+      auto low = col1 < std::string("c");
+      auto below = [](const std::set<qtl::row> &v){
+        std::set<qtl::row> w;
+        for( auto const &r:v ){ if( r[1] < lex::scalar(std::string("c")) ){ w.insert(r); } }
+        return w;
+      };
+      for( int pass=0; pass<2; ++pass ){ // pass 2 sees pass 1's splits
+        expect("prefix", s46[pre({"t46a"})], a);
+        expect("other prefix", s46[pre({"t46b"})], b);
+        expect("prefix + filter", s46[pre({"t46a"})][low], below(a));
+        expect("unused prefix", s46[pre({"t46-none"})], {});
+        expect("unused prefix + filter", s46[pre({"t46-none"})][low], {});
+        expect("two-element prefix", s46[pre({"t46a","bb"})], {row({"t46a","bb"})});
+      }
+      // the checks around here are only "after split" if the index has split
+      qtl::traversal_stats::reset();
+      expect("split index", s46[pre({"t46a"})][low], below(a));
+      assert(qtl::traversal_stats::vertices_visited > 1);
+      // insert after splitting, through a prefix handle
+      s46[pre({"t46a"})] = row({"a0"});
+      s46[pre({"t46a"})] = row({"z0"});
+      a.insert(row({"t46a","a0"}));
+      a.insert(row({"t46a","z0"}));
+      expect("insert after split", s46[pre({"t46a"})], a);
+      expect("insert after split + filter", s46[pre({"t46a"})][low], below(a));
+      // delete what a filtered query returns, as SQL DELETE does
+      std::vector<qtl::row> doomed;
+      for( auto r : s46[pre({"t46a"})][low] ){ doomed.push_back(r); }
+      for( auto const &r:doomed ){
+        s46[std::vector<lex::scalar>(r.begin(), r.end())] = nullptr;
+        a.erase(r);
+      }
+      expect("after delete: a", s46[pre({"t46a"})], a);
+      expect("after delete: b untouched", s46[pre({"t46b"})], b);
+      expect("after delete: a filtered", s46[pre({"t46a"})][low], {});
+      assert(f46 == 0);
+      std::cerr << "§46 prefix restriction test PASSED (" << a.size() << " + " << b.size() << " rows)\n";
     }
 
     exit(0);
