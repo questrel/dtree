@@ -21,6 +21,7 @@
 #include <coroutine>
 // using std::experimental::suspend_always=std::suspend_always;
 #include "generator.h"
+#include "dtree_shm.h" // a store in a mapped file
 #include <sys/types.h>
 #include <unistd.h>
 #include "row.h"
@@ -99,7 +100,7 @@ public:
   // The adaptive-splitting scheme that would use it is not yet complete.
   static inline std::map<path,std::optional<std::vector<splits>>,path::lexicographical_less> confluence;
 
-#define BASE_T std::pair<path, std::shared_ptr<vertex>>
+#define BASE_T std::pair<path, qtl::counted_ptr<vertex>>
   class kv : public BASE_T , public std::enable_shared_from_this<kv> {
     using base_t = BASE_T;
 #undef BASE_T
@@ -285,7 +286,7 @@ public:
     }; // end class section::iterator
   }; // end class section
 
-  //#define BASE_T std::map<path, std::shared_ptr<vertex>,path::lexicographical_less,questrel::shared_memory_allocator<std::map<path,std::shared_ptr<vertex>>::value_type>>
+  //#define BASE_T std::map<path, qtl::counted_ptr<vertex>,path::lexicographical_less,questrel::shared_memory_allocator<std::map<path,qtl::counted_ptr<vertex>>::value_type>>
 // add a filter to a handle's predicate: both must hold
 static inline void conjoin(path::optexpr &p, const qtl::expr &e){
   if( p.has_value() ){
@@ -295,7 +296,7 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
   }
 }
 
-#define BASE_T std::map<path, std::shared_ptr<vertex>, path::lexicographical_less>
+#define BASE_T std::map<path, qtl::counted_ptr<vertex>, path::lexicographical_less>
   class lattice : public BASE_T {
     using base_t = BASE_T;
 #undef BASE_T
@@ -303,6 +304,7 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
   std::optional<lex_t> buf;
   public:
     using base_t::base_t;
+    using base_map=base_t;
     base_t *m;
 #if 1
   lattice():lattice((std::string)__BASE_FILE__){}
@@ -339,14 +341,14 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
 
      base_t::mapped_type operator[](const path &p) const {
      /**/NOTRACE(std::cerr << __PRETTY_FUNCTION__ << '(' << p << ")const" << '\n';);
-      auto v = (*m)[p];
+      auto f = m->find(p); qtl::counted_ptr<vertex> v; if( f != m->end() ){ v = f->second; }
       if(!v){
         NOTRACE(std::cerr << "!v\n";);
-        v = std::make_shared<vertex>();
+        v = qtl::make_counted<vertex>();
         NOTRACE(std::cerr << (void *)v.get() << '\n';)
         NOTRACE(std::cerr << *v << '\n';)
         //	   base_t::operator[](p)=v;
-        (*m)[p] = v;
+        { questrel::in_segment in_file; (*m)[p] = v; }
         NOTRACE(std::cerr << (void *)base_t::operator[](p).get() << '\n';)
         NOTRACE(std::cerr << *base_t::operator[](p) << '\n';)
       }
@@ -357,13 +359,13 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
 #if 1
     base_t::mapped_type &operator[](const path &p){
      /**/NOTRACE(std::cerr << __PRETTY_FUNCTION__ << '(' << p << ')' << '\n';);
-      auto v = (*m)[p];
+      auto f = m->find(p); qtl::counted_ptr<vertex> v; if( f != m->end() ){ v = f->second; }
       if(!v){
         NOTRACE(std::cerr << "!v\n";);
-        v = std::make_shared<vertex>();
+        v = qtl::make_counted<vertex>();
        /**/NOTRACE(std::cerr << v << '\n';)
         //	   base_t::operator[](p)=v;
-        (*m)[p] = v;
+        { questrel::in_segment in_file; (*m)[p] = v; }
         NOTRACE(std::cerr << (void *)base_t::operator[](p).get() << '\n';)
         NOTRACE(std::cerr << *base_t::operator[](p) << '\n';)
       }
@@ -621,7 +623,7 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
 #undef BASE_T
     public:
       using base_t::base_t;
-      std::shared_ptr<vertex> l;
+      qtl::counted_ptr<vertex> l;
       mutable path::requirements      predicate;
       class leaf {
       public:
@@ -1110,7 +1112,7 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
 	  }
 	  vertex v=lv;
           NOTRACE( std::cerr << "{p,v}:" << "{" << p << "," << v << "}" << '\n'; )
-	  auto sv=std::make_shared<vertex>(v);
+	  auto sv=qtl::make_counted<vertex>(v);
 	  b[p]=sv;
       }   
       //      NOTRACE( std::cerr << r << '\n'; )
@@ -1380,8 +1382,8 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
     auto rp = std::partition(r.begin(), r.end(), [b, j](const row &r){ return r.size()<=j || r[j] < b; });
     auto r0 = rows(r.begin(), rp);
     auto r1 = rows(rp, r.end());
-    auto v0 = std::make_shared<vertex>(r0);
-    auto v1 = std::make_shared<vertex>(rows(rp, r.end()));
+    auto v0 = qtl::make_counted<vertex>(r0);
+    auto v1 = qtl::make_counted<vertex>(rows(rp, r.end()));
 
    /**/NOTRACE(std::cerr << "r0:" << r0 << '\n';)
    /**/NOTRACE(std::cerr << "r1:" << r1 << '\n';)
@@ -1391,8 +1393,8 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
       TRACE( std::cerr << s0 << " = " << p <<"+"<< segment(i, interval({}, b)) << '\n'; )
       TRACE( std::cerr << s1 << " = " << p <<"+"<< segment(i, interval(b, {})) << '\n'; )
 
-      root[s0] = std::make_shared<vertex>(r0);
-      root[s1] = std::make_shared<vertex>(r1);
+      root[s0] = qtl::make_counted<vertex>(r0);
+      root[s1] = qtl::make_counted<vertex>(r1);
 
       NOTRACE(std::cerr << "root:" << root << '\n';)
       NOTRACE( std::cerr << "stack().path():" <<  stack().path() << '\n'; );
@@ -1434,19 +1436,19 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
          TRACE( std::cerr << "root[" << p + segment(i, interval({}, b)) << "]= make_shared<vertex>(r0)\n"; )
          TRACE( std::cerr << "root["  << p + segment(i, interval(b, {})) << "]= make_shared<vertex>(r1)\n"; )
 
-          root[p + segment(i, interval({}, b))] = std::make_shared<vertex>(r0);
-          root[p + segment(i, interval(b, {}))] = std::make_shared<vertex>(r1);
+          root[p + segment(i, interval({}, b))] = qtl::make_counted<vertex>(r0);
+          root[p + segment(i, interval(b, {}))] = qtl::make_counted<vertex>(r1);
 
 	  TRACE( std::cerr << "root[pp] = " <<  root[pp] << "\n"; )
 	  TRACE( std::cerr << "root["  << pp << "= make_shared<vertex>(v)\n"; )
 
-         root[pp]=std::make_shared<vertex>(v);
+         root[pp]=qtl::make_counted<vertex>(v);
 
          NOTRACE( std::cerr << std::get<1>(*root[pp])[i] << '\n'; );
 	 TRACE( std::cerr << "root[" << p << "]=" << root[p] << '\n'; );
           NOTRACE(std::cerr << "root=" << root << '\n';)
 	 TRACE( std::cerr << "root.erase(" << p << ")\n"; );
-	  root.erase(p);
+	  root.m->erase(p);
 	 return;
        }
      }
@@ -1471,13 +1473,13 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
     NOTRACE( std::cerr << "root[" << p + segment(i, interval({}, b)) << "= make_shared<vertex>(r0)\n"; )
     NOTRACE( std::cerr << "root["  << p + segment(i, interval(b, {})) << "= make_shared<vertex>(r1)\n"; )
 
-    root[p + segment(i, interval({}, b))] = std::make_shared<vertex>(r0);
-    root[p + segment(i, interval(b, {}))] = std::make_shared<vertex>(r1);
+    root[p + segment(i, interval({}, b))] = qtl::make_counted<vertex>(r0);
+    root[p + segment(i, interval(b, {}))] = qtl::make_counted<vertex>(r1);
 
     auto v = std::vector<splits>(i + 1);
     v[i]   = { {}, { b } };
-    TRACE( std::cerr << "root[" << p << "] = std::make_shared<vertex>(v) \n" );
-    root[p] = std::make_shared<vertex>(v);
+    TRACE( std::cerr << "root[" << p << "] = qtl::make_counted<vertex>(v) \n" );
+    root[p] = qtl::make_counted<vertex>(v);
     NOTRACE(std::cerr << "["<< p << "]" << '\n';)
     NOTRACE(std::cerr << "root="<< root << '\n';)
 }
@@ -1550,12 +1552,12 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
         auto rp  = std::partition(r.begin(), r.end(), [bnd, i](const row &rw){ return rw.size()<=i || rw[i] < bnd; });
         auto r0  = rows(r.begin(), rp);
         auto r1  = rows(rp, r.end());
-        root[p + segment(i, interval({}, bnd))] = std::make_shared<vertex>(r0);
-        root[p + segment(i, interval(bnd, {}))] = std::make_shared<vertex>(r1);
+        root[p + segment(i, interval({}, bnd))] = qtl::make_counted<vertex>(r0);
+        root[p + segment(i, interval(bnd, {}))] = qtl::make_counted<vertex>(r1);
         auto nv = std::vector<splits>(i + 1);
         nv[i]   = { {}, { bnd } };
         TRACE( std::cerr << "split_leaf: root[" << p << "] -> interior on column " << i << " at boundary " << bnd << "\n"; )
-        root[p] = std::make_shared<vertex>(nv);
+        root[p] = qtl::make_counted<vertex>(nv);
         return;
       }
     }
@@ -1727,7 +1729,7 @@ ld: symbol(s) not found for architecture x86_64
        NOTRACE(std::cerr << "v%p.path() " << (prefix() + v) % p.path() << "\n";);
        assert(p.v()->is_leaf());
        NOTRACE(std::cerr << "std::get<0>(*p.v()):" << std::get<0>(*p.v()) << "\n";);
-       std::get<0>(*p.v()).push_back((prefix() + v) % p.path());
+       { const row t=(prefix() + v) % p.path(); questrel::in_segment in_file; std::get<0>(*p.v()).push_back(t); } // only the stored copy is made in the file
        NOTRACE(std::cerr << "std::get<0>(*p.v()):" << std::get<0>(*p.v()) << "\n";);
        NOTRACE(std::cerr << "*p.v()" << *p.v() << "\n";);
        NOTRACE(std::cerr << "root:" << root << "\n";);
@@ -1894,6 +1896,34 @@ public:
   }
   inline std::ostream& write()const{
     return write(std::cout);
+  }
+  // A store in a mapped file. create(): the (empty) store is built in FILE from now on. open(): the store in FILE is used at once, with
+  // nothing read or converted; read-only opening maps it privately, so queries cannot change the file. close(): everything is in the file.
+  struct image { char magic[16]; uint32_t sizes[8]; lattice::base_map map; };
+  static void sizes_of(uint32_t *s){ uint32_t t[8]={sizeof(image),sizeof(vertex),sizeof(row),sizeof(lex::scalar),sizeof(path),sizeof(splits),sizeof(boundary_t),sizeof(std::string)}; memcpy(s,t,sizeof t); }
+  static void create(const std::string &f){
+    if( questrel::segment::a ){ throw std::runtime_error("a store file is already open"); }
+    ::unlink(f.c_str());
+    questrel::segment::read_only=false;
+    questrel::segment::a=new questrel::shared_memory_allocator<char>(f.c_str());
+    questrel::segment::a->hold();
+    auto i=new (questrel::segment::a->allocate(sizeof(image))) image();
+    memcpy(i->magic,"DTREE-MAPPED-1\0",16); sizes_of(i->sizes);
+    questrel::segment::a->set_root(reinterpret_cast<char*>(i));
+    root.m=rp->m=&i->map;
+  }
+  static void open(const std::string &f, bool read_only=true){
+    if( questrel::segment::a ){ throw std::runtime_error("a store file is already open"); }
+    if( ::access(f.c_str(),R_OK) ){ throw std::runtime_error("cannot read "+f); }
+    auto a=new questrel::shared_memory_allocator<char>(f.c_str(),read_only);
+    auto i=reinterpret_cast<image*>(a->get_root()); uint32_t s[8]; sizes_of(s);
+    if( !i || memcmp(i->magic,"DTREE-MAPPED-1\0",16) || memcmp(i->sizes,s,sizeof s) ){ throw std::runtime_error(f+" is not a dtree file made by a program with this data layout"); }
+    questrel::segment::read_only=read_only; questrel::segment::a=a;
+    if( !read_only ){ a->hold(); }
+    root.m=rp->m=&i->map;
+  }
+  static void close(){
+    if( auto a=questrel::segment::a ){ if( !questrel::segment::read_only ){ a->release(); } a->close(); delete a; questrel::segment::a=nullptr; root.m=rp->m=&root; }
   }
   void save(const std::string &f="store.dat"){
     //TRACE(

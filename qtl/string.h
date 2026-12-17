@@ -322,7 +322,7 @@ public:
     }
     return *_opt; 
   }
-  decltype(_this)& view_()const{ if( _opt ){ _this=base_t(_opt->data(),_opt->size()); } return _this; }
+  decltype(_this)& view_()const{ if( _opt && (_this.data()!=_opt->data() || _this.size()!=_opt->size()) ){ _this=base_t(_opt->data(),_opt->size()); } return _this; } // no write when nothing changes: the string may be in a shared file
 #define inherit(f) void f{ std_().f; view_(); }
   inherit(clear())
 #undef inherit
