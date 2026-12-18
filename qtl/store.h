@@ -1357,6 +1357,9 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
     }
   }
   
+  // Nested splits (experiment): split() normally adds a boundary on the parent's column to the parent's own list, so all splits on one
+  // column hang from one vertex and a search tests every leaf. With nest_splits the split leaf becomes an interior vertex of its own.
+  static inline bool nest_splits=false;
   static void split(const lattice::iterator &ki, int i, const boundary_t &b){
     TRACE( std::cerr << __PRETTY_FUNCTION__ << '(' << ki << "," << i << ',' << b << ")\n"; )
     NOTRACE( std::cerr << "root:" << root << '\n'; )
@@ -1428,7 +1431,7 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
 #endif
 	 }
 
-       if( v.size()>i && !v[i].div().empty() ){
+       if( v.size()>i && !v[i].div().empty() && !nest_splits ){ // nest_splits: the leaf becomes an interior vertex instead (below)
          //while( v.size()<=i ){ v.push_back({}); }
          NOTRACE( std::cerr << v[i] << '\n'; );
          NOTRACE( std::cerr << v[i].div() << '\n'; );
