@@ -8,6 +8,17 @@
 #include <iostream>
 #include <string>
 #include <utility>
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define DTREE_SHM_LSAN 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+#define DTREE_SHM_LSAN 1
+#endif
+#ifdef DTREE_SHM_LSAN
+#include <sanitizer/lsan_interface.h>
+#endif
 namespace questrel {
 struct segment {
     static inline shared_memory_allocator<char>* a = nullptr;                    // the mapped file, if any
@@ -15,6 +26,15 @@ struct segment {
     static inline thread_local int depth = 0;
     static bool in_range(const void* p) { auto x = (size_t) p; return x >= 0x200000000000ULL && x < 0x400000000000ULL; } // new_file_address: 32 ranges of 1 TB
 };
+// LeakSanitizer does not scan mapped files: register the file's blocks, so objects that only the file points to are not reported as leaks
+inline void register_with_leak_checker(shared_memory_allocator<char>* a) {
+#ifdef DTREE_SHM_LSAN
+    auto h = a->get_header(); const size_t n = sizeof(h->__free_list) / sizeof(h->__free_list[0]);
+    for (size_t i = 0; i < n; i++) if (h->__free_list[i].__base) __lsan_register_root_region(h->__free_list[i].__base, size_t(1) << i);
+#else
+    (void) a;
+#endif
+}
 struct in_segment {                                                                // scope: allocations go to the file (no effect without a writable file)
     bool on; in_segment() : on(segment::a && !segment::read_only) { if (on) ++segment::depth; }
     ~in_segment() { if (on) --segment::depth; } in_segment(const in_segment&) = delete;

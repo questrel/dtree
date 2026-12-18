@@ -1918,7 +1918,7 @@ public:
     auto a=new questrel::shared_memory_allocator<char>(f.c_str(),read_only);
     auto i=reinterpret_cast<image*>(a->get_root()); uint32_t s[8]; sizes_of(s);
     if( !i || memcmp(i->magic,"DTREE-MAPPED-1\0",16) || memcmp(i->sizes,s,sizeof s) ){ throw std::runtime_error(f+" is not a dtree file made by a program with this data layout"); }
-    questrel::segment::read_only=read_only; questrel::segment::a=a;
+    questrel::segment::read_only=read_only; questrel::segment::a=a; questrel::register_with_leak_checker(a);
     if( !read_only ){ a->hold(); }
     root.m=rp->m=&i->map;
   }
