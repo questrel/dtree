@@ -1379,7 +1379,7 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
       }
     auto r  = std::get<0>(*ki.v());
     auto j=i%p;
-    auto rp = std::partition(r.begin(), r.end(), [b, j](const row &r){ return r.size()<=j || r[j] < b; });
+    auto rp = std::stable_partition(r.begin(), r.end(), [b, j](const row &r){ return r.size()<=j || r[j] < b; });
     auto r0 = rows(r.begin(), rp);
     auto r1 = rows(rp, r.end());
     auto v0 = qtl::make_counted<vertex>(r0);
@@ -1549,7 +1549,7 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
         auto bnd = std::get<1>(b);
         auto v   = (*(l.m))[p];
         auto r   = v->log();
-        auto rp  = std::partition(r.begin(), r.end(), [bnd, i](const row &rw){ return rw.size()<=i || rw[i] < bnd; });
+        auto rp  = std::stable_partition(r.begin(), r.end(), [bnd, i](const row &rw){ return rw.size()<=i || rw[i] < bnd; });
         auto r0  = rows(r.begin(), rp);
         auto r1  = rows(rp, r.end());
         root[p + segment(i, interval({}, bnd))] = qtl::make_counted<vertex>(r0);
@@ -1729,7 +1729,7 @@ ld: symbol(s) not found for architecture x86_64
        NOTRACE(std::cerr << "v%p.path() " << (prefix() + v) % p.path() << "\n";);
        assert(p.v()->is_leaf());
        NOTRACE(std::cerr << "std::get<0>(*p.v()):" << std::get<0>(*p.v()) << "\n";);
-       { const row t=(prefix() + v) % p.path(); questrel::in_segment in_file; std::get<0>(*p.v()).push_back(t); } // only the stored copy is made in the file
+       { const row t=(prefix() + v) % p.path(); questrel::in_segment in_file; std::get<0>(*p.v()).push_back(t); sorted_leaves=false; if( img ){ img->sorted=0; } } // only the stored copy is made in the file
        NOTRACE(std::cerr << "std::get<0>(*p.v()):" << std::get<0>(*p.v()) << "\n";);
        NOTRACE(std::cerr << "*p.v()" << *p.v() << "\n";);
        NOTRACE(std::cerr << "root:" << root << "\n";);
@@ -1899,7 +1899,15 @@ public:
   }
   // A store in a mapped file. create(): the (empty) store is built in FILE from now on. open(): the store in FILE is used at once, with
   // nothing read or converted; read-only opening maps it privately, so queries cannot change the file. close(): everything is in the file.
-  struct image { char magic[16]; uint32_t sizes[8]; lattice::base_map map; };
+  struct image { char magic[16]; uint32_t sizes[8]; lattice::base_map map; uint32_t sorted; };
+  static inline image *img=nullptr;
+  // Sorted leaves (experiment): while sorted_leaves is set, every leaf's rows are in ascending order, so a search can skip any stretch
+  // of a leaf whose first-column values the query rules out (search_leaf). Inserting clears it; sort_leaves() sets it; splits keep it.
+  static inline bool sorted_leaves=false;
+  static void sort_leaves(){
+    for( auto &[p,v] : *root.m ){ if( v && v->is_leaf() ){ auto &r=v->log(); std::sort(r.begin(),r.end()); } }
+    sorted_leaves=true; if( img && !questrel::segment::read_only ){ img->sorted=1; }
+  }
   static void sizes_of(uint32_t *s){ uint32_t t[8]={sizeof(image),sizeof(vertex),sizeof(row),sizeof(lex::scalar),sizeof(path),sizeof(splits),sizeof(boundary_t),sizeof(std::string)}; memcpy(s,t,sizeof t); }
   static void create(const std::string &f){
     if( questrel::segment::a ){ throw std::runtime_error("a store file is already open"); }
@@ -1910,7 +1918,7 @@ public:
     auto i=new (questrel::segment::a->allocate(sizeof(image))) image();
     memcpy(i->magic,"DTREE-MAPPED-1\0",16); sizes_of(i->sizes);
     questrel::segment::a->set_root(reinterpret_cast<char*>(i));
-    root.m=rp->m=&i->map;
+    root.m=rp->m=&i->map; img=i; sorted_leaves=false;
   }
   static void open(const std::string &f, bool read_only=true){
     if( questrel::segment::a ){ throw std::runtime_error("a store file is already open"); }
@@ -1920,7 +1928,7 @@ public:
     if( !i || memcmp(i->magic,"DTREE-MAPPED-1\0",16) || memcmp(i->sizes,s,sizeof s) ){ throw std::runtime_error(f+" is not a dtree file made by a program with this data layout"); }
     questrel::segment::read_only=read_only; questrel::segment::a=a; questrel::register_with_leak_checker(a);
     if( !read_only ){ a->hold(); }
-    root.m=rp->m=&i->map;
+    root.m=rp->m=&i->map; img=i; sorted_leaves=i->sorted;
   }
   static void close(){
     if( auto a=questrel::segment::a ){
@@ -1932,7 +1940,7 @@ public:
           ++it;
         }
       }
-      if( !questrel::segment::read_only ){ a->release(); } a->close(); delete a; questrel::segment::a=nullptr; root.m=rp->m=&root; }
+      if( !questrel::segment::read_only ){ a->release(); } a->close(); delete a; questrel::segment::a=nullptr; root.m=rp->m=&root; img=nullptr; }
   }
   void save(const std::string &f="store.dat"){
     //TRACE(
@@ -2118,8 +2126,28 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
   static recursive_generator<qtl::row> search_leaf(const lattice &l, path p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e){
     TRACE(std::cerr << __PRETTY_FUNCTION__ << "(" << p << ") " << __LINE__ << '\n'; )
       auto v = (*(l.m))[p];
-      auto r = v->log();
       sample<row> pass, fail;
+      // Sorted leaves: halve the leaf; a stretch whose first-column values the query rules out is skipped whole, short stretches are
+      // checked row by row. The leaf is read in place (v keeps it alive). Rows come out in the same order as the full scan.
+      bool pinned=false; for( const auto &x : p ){ if( x.is_point() ){ pinned=true; } } // pinned columns are left out of the rows
+      if( sorted_leaves && !pinned && v->is_leaf() && std::get<0>(*v).size() > 16 ){
+        const auto &R = std::get<0>(*v); const auto re = e.range_form();
+        std::vector<std::pair<size_t,size_t>> todo{{0,R.size()}};
+        while( !todo.empty() ){
+          auto [a,b] = todo.back(); todo.pop_back();
+          if( b-a > 16 && R[a].size() && R[b-1].size() ){
+            auto I = qtl::interval(lex::scalar(R[a][0]), qtl::infi, lex::scalar(R[b-1][0]), qtl::supre);
+            if( re.admits(path() + segment(0, I)) == kleen::F ){ continue; }
+            size_t m = a + (b-a)/2; todo.push_back({m,b}); todo.push_back({a,m}); continue;
+          }
+          for( size_t k=a; k<b; ++k ){
+            ++traversal_stats::leaf_rows_evaluated;
+            if( (path(),R[k]).satisfies(e) == kleen::T ){ ++traversal_stats::rows_yielded; row x = R[k]; co_yield x; }
+          }
+        }
+        co_return; // no split: with binary search a leaf needs none
+      }
+      auto r = v->log();
       for( auto i:r ){
 	TRACE(std::cerr << "i = " << i << "\n"; );
 	//	TRACE(std::cerr << "path(),i) = " << (path(),i) << "\n"; );
