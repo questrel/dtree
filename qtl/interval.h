@@ -422,8 +422,10 @@ namespace qtl{
 	*this=nullptr;
       }
       if( k==kleen::F ){
-        u().value()=(S)0;
-        l().value()=(S)0;
+        // (S)0 converts through double, snprintf and three regular expressions; a failed row test lands here, so build it once
+        static const S zero=(S)0;
+        u().value()=zero;
+        l().value()=zero;
       }
       if( k!=kleen::T ){
       }

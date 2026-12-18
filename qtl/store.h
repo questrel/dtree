@@ -2019,6 +2019,24 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
     co_return;
   }
 #endif
+  // Duplicate removal (speed branch). A query can return a row twice in two ways: a leaf holds the same row twice (insert
+  // appends without looking), or the search reaches one leaf by two routes (a vertex split on more than one column makes the
+  // lattice a DAG). So: a leaf already read in this query is skipped (by address; the vertices are held so an address is not
+  // reused while the query runs), and within a leaf rows are compared by a hash of their bytes, then exactly. Only once the
+  // search has passed a vertex split on two or more columns, where two different leaves might hold the same row, are rows also
+  // checked across leaves as before, by their encoded bytes. Rows found before that come from parts of the space the DAG
+  // vertex does not cover, so they cannot repeat there.
+  struct dedup_state{
+    std::unordered_set<const void*> leaves;
+    std::vector<qtl::counted_ptr<vertex>> keep;
+    bool dag=false;
+    std::unordered_set<std::string> seen;
+  };
+  static size_t row_hash(const row &r){
+    size_t h=r.size();
+    for( const auto &x:r ){ const auto &b=x._this.view_(); h = h*1000003u ^ std::hash<std::string_view>{}(std::string_view(b.data(),b.size())); }
+    return h;
+  }
   // C2a: `p` is BY VALUE — coroutine parameters taken by reference are the
   // classic C++20 trap: the frame outlives the call expression, so a ref
   // bound to a temporary (`{}` at the lval::begin() boundary; argument
@@ -2028,7 +2046,7 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
   // that outlives the generator — `l` is the store's lattice member; `e` is
   // dedup_search's by-value copy (interior frames nest inside its lifetime).
   // Outermost callers must pass lvalues for `e`.
-  static  recursive_generator<qtl::row> search_vertex(const lattice &l,path p,const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &re){
+  static  recursive_generator<qtl::row> search_vertex(const lattice &l,path p,const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &re, dedup_state *ds=nullptr){
     ++traversal_stats::vertices_visited;
     TRACE(std::cerr << __PRETTY_FUNCTION__ << " " << __LINE__ << '\n';)
       TRACE(std::cerr << "l.m=" << l.m << '\n';)
@@ -2043,8 +2061,9 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
       TRACE(std::cerr << "!=" << !v << '\n';)
       //    if( !v ){ co_return; };
     if( v->is_leaf() ){
-      co_yield search_leaf(l,p,e);
+      co_yield search_leaf(l,p,e,ds);
     }else{
+      if( ds && !ds->dag ){ size_t n=0; for( const auto &s:v->divs() ){ n += !s.div().empty(); } if( n>1 ){ ds->dag=true; } }
       TRACE(std::cerr <<  qtl::type_name<decltype(*v)>() << "\n"; )
       TRACE(std::cerr <<  qtl::type_name<decltype(v->divs())>() << "\n"; )
 	auto d=choose(v->divs());
@@ -2054,7 +2073,7 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
 	  auto p2 = p+segment(d,s);
 	  TRACE(std::cerr << p2 << "\n"; )
 	  if( re.admits(p2) == kleen::F ){ ++traversal_stats::vertices_pruned; continue; }
-	  co_yield search_vertex(l, p2, e, re);
+	  co_yield search_vertex(l, p2, e, re, ds);
 	}
     }
 #if 0
@@ -2094,12 +2113,12 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
     // equality on the canonical encoding is exactly row equality, and an
     // unordered_set of the encoded strings is cheaper to hash/compare than
     // qtl::row's element-wise operator< (row.h:272-275, used by std::set).
-    std::unordered_set<std::string> seen;
+    // Speed branch: the duplicates are removed in search_leaf (see dedup_state), not by encoding every row here.
+    dedup_state ds;
     const auto re = e.range_form(); // what interior vertices are tested against
-    for( auto r : search_vertex(l,p,e,re) ){
+    for( auto r : search_vertex(l,p,e,re,&ds) ){
       if( r.size() < prefix.size() || !std::equal(prefix.begin(), prefix.end(), r.begin()) ){ continue; }
-      std::string encoded = lex::string::_string((lex::string)r); // encoded, so distinct rows stay distinct
-      if( seen.insert(encoded).second ) co_yield r;
+      co_yield r;
     }
     TRACE( traversal_stats::print(std::cerr); )
   }
@@ -2118,24 +2137,103 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
   // row's actual value with the leaf's (coarser) admitted interval and could
   // wrongly admit rows that merely share the leaf's interval but differ in
   // value -- see PHASE2_PLAN.md C2b step 2 notes.
-  static recursive_generator<qtl::row> search_leaf(const lattice &l, path p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e){
+  // Fast row test (speed branch). Most queries compare columns with literals: col OP lit or lit OP col, OP one of = != < <= > >=,
+  // joined by AND and OR. For those, a row is tested by comparing the encoded values directly (the same order the interval
+  // evaluator uses), instead of building a path of point intervals from the row and running the general evaluator over it.
+  // A row whose column is missing or null goes to the general evaluator, so three-valued results are unchanged.
+  // fast_rows: 0 off, 1 on, 2 on and every fast result checked against the general evaluator (disagreements in fast_mismatch).
+  static inline int fast_rows = 1;
+  static inline long fast_used = 0, fast_fallback = 0, fast_mismatch = 0;
+  struct fastpred{
+    int kind = 0;               // 0 comparison, 1 and, 2 or
+    qtl::op o{};
+    size_t col = 0;
+    lex::scalar v;
+    bool flip = false;          // the literal is on the left
+    std::vector<fastpred> sub;
+  };
+  template<class N> static bool fast_compile(const N &t, fastpred &f){
+    switch( t.o ){
+    case qtl::op::logical_and: case qtl::op::logical_or:{
+      if( t.branches.empty() ){ return false; }
+      f.kind = t.o == qtl::op::logical_and ? 1 : 2;
+      for( const auto &b:t.branches ){ fastpred s; if( !fast_compile(b, s) ){ return false; } f.sub.push_back(std::move(s)); }
+      return true;
+    }
+    case qtl::op::equal_to: case qtl::op::not_equal_to: case qtl::op::less: case qtl::op::less_equal: case qtl::op::greater: case qtl::op::greater_equal:{
+      if( t.branches.size() != 2 ){ return false; }
+      auto lit = [](const auto &x){ return x.o == qtl::op::lit && x.branches.empty() && x.cachevalue && x.cachevalue->is_point(); };
+      auto col = [](const auto &x){ return x.o == qtl::op::column && x.branches.empty() && x.identifier && !x.identifier->empty()
+                                           && std::all_of(x.identifier->begin(), x.identifier->end(), [](char c){ return c >= '0' && c <= '9'; }); };
+      const auto &a = t.branches[0], &b = t.branches[1];
+      if( col(a) && lit(b) ){ f.col = std::stoul(*a.identifier); f.v = b.cachevalue->l().value(); f.flip = false; }
+      else if( lit(a) && col(b) ){ f.col = std::stoul(*b.identifier); f.v = a.cachevalue->l().value(); f.flip = true; }
+      else{ return false; }
+      f.kind = 0; f.o = t.o; return true;
+    }
+    default: return false;
+    }
+  }
+  static std::optional<bool> fast_eval(const fastpred &f, const row &r){
+    if( f.kind ){
+      bool any = false;
+      for( const auto &s:f.sub ){
+        auto x = fast_eval(s, r); if( !x ){ return std::nullopt; }
+        if( f.kind == 1 && !*x ){ return false; }
+        if( f.kind == 2 && *x ){ any = true; break; }
+      }
+      return f.kind == 1 ? true : any;
+    }
+    if( f.col >= r.size() || r[f.col].is_null() ){ return std::nullopt; }
+    int c = static_cast<const lex::number&>(r[f.col]).cmp(f.v); c = (c > 0) - (c < 0); if( f.flip ){ c = -c; }
+    switch( f.o ){
+    case qtl::op::equal_to: return c == 0;
+    case qtl::op::not_equal_to: return c != 0;
+    case qtl::op::less: return c < 0;
+    case qtl::op::less_equal: return c <= 0;
+    case qtl::op::greater: return c > 0;
+    case qtl::op::greater_equal: return c >= 0;
+    default: return std::nullopt;
+    }
+  }
+  static recursive_generator<qtl::row> search_leaf(const lattice &l, path p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, dedup_state *ds=nullptr){
     TRACE(std::cerr << __PRETTY_FUNCTION__ << "(" << p << ") " << __LINE__ << '\n'; )
       auto v = (*(l.m))[p];
-      auto r = v->log();
+      // By reference (speed branch): copying the whole leaf for every search cost as much as testing it. `v` holds the vertex
+      // for the life of this frame; the leaf must not be changed while a query is reading it (split_leaf below runs after the loop).
+      if( ds ){ if( !ds->leaves.insert((const void*)&*v).second ){ co_return; } ds->keep.push_back(v); }
+      const auto &r = v->log();
+      std::unordered_multimap<size_t,size_t> here; size_t idx=0; // rows of this leaf already returned: hash -> index in r
       sample<row> pass, fail;
-      for( auto i:r ){
+      fastpred fp; const bool fast = fast_rows && e.has_value() && fast_compile(e.value(), fp);
+      for( const auto &i:r ){
 	TRACE(std::cerr << "i = " << i << "\n"; );
 	//	TRACE(std::cerr << "path(),i) = " << (path(),i) << "\n"; );
 	++traversal_stats::leaf_rows_evaluated;
-	if( (path(),i).satisfies(e) == kleen::T ){
+	kleen k;
+	std::optional<bool> fr; if( fast ){ fr = fast_eval(fp, i); }
+	if( fr ){
+	  ++fast_used; k = *fr ? kleen::T : kleen::F;
+	  if( fast_rows == 2 && (path(),i).satisfies(e) != k ){ ++fast_mismatch; k = (path(),i).satisfies(e); }
+	}else{
+	  if( fast ){ ++fast_fallback; }
+	  k = (path(),i).satisfies(e);
+	}
+	if( k == kleen::T ){
 	  ++traversal_stats::rows_yielded;
 	  pass.push_back(i);
 	  TRACE( std::cerr<< "co_yield i\n"; )
-	  co_yield i;
+	  bool dup=false;
+	  if( ds ){
+	    if( ds->dag ){ dup = !ds->seen.insert(lex::string::_string((lex::string)row(i))).second; }
+	    else{ size_t h=row_hash(i); auto [a,b]=here.equal_range(h); for( ; a!=b && !dup; ++a ){ dup = r[a->second]==i; } if( !dup ){ here.emplace(h,idx); } }
+	  }
+	  if( !dup ){ row x = i; co_yield x; }
 	}else{
 	  fail.push_back(i);
 	  TRACE(std::cerr << "fail(" << i << ")" << '\n';)
         }
+	idx++;
       }
       // Phase2 C2b.2b: on leaf exhaustion, teach the store where to split
       // (mirrors upstream operator++'s trigger, upstream:2185-2189) -- fires

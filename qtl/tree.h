@@ -141,7 +141,8 @@ class vec{
       A recurse( A(C::*f)(const std::vector<A>&,/*const*/ Args...)const ,/*const*/ Args... args)const{
             NOTRACE( std::cerr << __PRETTY_FUNCTION__ << '\n'; )
 	    std::vector<A> r;
-	    for( auto b:branches ){ 
+	    r.reserve(branches.size());
+	    for( const auto &b:branches ){ // by reference: a copy here copied the whole subtree on every evaluation
 #if 1
 	      /*NO*/TRACE( std::cerr << ""; )
 #else
