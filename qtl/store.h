@@ -2034,7 +2034,10 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
   // search has passed a vertex split on two or more columns, where two different leaves might hold the same row, are rows also
   // checked across leaves as before, by their encoded bytes. Rows found before that come from parts of the space the DAG
   // vertex does not cover, so they cannot repeat there.
+  struct fastpred;
   struct dedup_state{
+    bool fp_tried=false;
+    std::shared_ptr<fastpred> fp; // the query's fast predicate, compiled once per search (speed3)
     std::unordered_set<const void*> leaves;
     std::vector<qtl::counted_ptr<vertex>> keep;
     bool dag=false;
@@ -2075,12 +2078,19 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
       TRACE(std::cerr <<  qtl::type_name<decltype(*v)>() << "\n"; )
       TRACE(std::cerr <<  qtl::type_name<decltype(v->divs())>() << "\n"; )
 	auto d=choose(v->divs());
+	const fastpred *fp = vertex_fastpred(e, ds); // speed3: children tested on their split interval, before the path is built
 	for( auto s:v->divs()[d] ){
+	  if( fp ){
+	    ++vx_fast;
+	    const bool pruned = !fast_admit(*fp, p, d, &s);
+	    if( fast_vertices == 2 ){ const bool g = re.admits(p+segment(d,s)) == kleen::F; if( pruned && !g ){ ++vx_only_fast; } if( !pruned && g ){ ++vx_only_general; } }
+	    if( pruned ){ ++vx_fast_pruned; ++traversal_stats::vertices_pruned; continue; }
+	  }
 	  TRACE(std::cerr <<  qtl::type_name<decltype(s)>() << "\n"; )
           TRACE(std::cerr << s << "\n"; )
 	  auto p2 = p+segment(d,s);
 	  TRACE(std::cerr << p2 << "\n"; )
-	  if( re.admits(p2) == kleen::F ){ ++traversal_stats::vertices_pruned; continue; }
+	  if( !fp ){ ++vx_general; if( re.admits(p2) == kleen::F ){ ++traversal_stats::vertices_pruned; continue; } }
 	  co_yield search_vertex(l, p2, e, re, ds);
 	}
     }
@@ -2229,6 +2239,41 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
     case qtl::op::greater_equal: return {lower(f.v), n};
     default: return {0,n};
     }
+  }
+  // Fast vertex test (speed3). search_vertex tested every child against the range form of the query with the general interval
+  // evaluator; that was most of the time in a sorted-leaf search (pooled profile: optree::eval 43%). When the query compiles to
+  // a fastpred (see fast_compile), a child is pruned when the fastpred cannot hold anywhere in the child's path: a comparison
+  // on column c cannot hold if c's interval lies wholly on the wrong side of the literal (strictly; a literal on a bound is
+  // left to the leaf's row tests), AND fails if any part fails, OR if all do. Infinite, empty and null bounds never prune.
+  // This prunes no more than the general test can justify; the rows are still tested one by one in search_leaf.
+  // fast_vertices: 0 off, 1 on, 2 on and checked against the general test (counts in vx_*).
+  static inline int fast_vertices = 1;
+  static inline long vx_fast = 0, vx_fast_pruned = 0, vx_general = 0, vx_only_fast = 0, vx_only_general = 0;
+  static bool fast_admit(const fastpred &f, const path &p, size_t d = (size_t)-1, const qtl::interval *sd = nullptr){
+    if( f.kind == 1 ){ for( const auto &s:f.sub ){ if( !fast_admit(s, p, d, sd) ){ return false; } } return true; }
+    if( f.kind == 2 ){ for( const auto &s:f.sub ){ if( fast_admit(s, p, d, sd) ){ return true; } } return false; }
+    const qtl::interval *iv = f.col == d && sd ? sd : f.col < p.size() ? &p[f.col] : nullptr;
+    if( !iv ){ return true; }
+    const auto &lo = iv->l().value(), &hi = iv->u().value();
+    auto usable = [](const lex::scalar &x){ return !x.is_null() && !x.is_inf(); };
+    auto cmpv = [&](const lex::scalar &x){ int c = static_cast<const lex::number&>(x).cmp(f.v); return (c > 0) - (c < 0); };
+    qtl::op o = f.o;
+    if( f.flip ){ switch( o ){ case qtl::op::less: o=qtl::op::greater; break; case qtl::op::less_equal: o=qtl::op::greater_equal; break;
+                             case qtl::op::greater: o=qtl::op::less; break; case qtl::op::greater_equal: o=qtl::op::less_equal; break; default: break; } }
+    switch( o ){
+    case qtl::op::equal_to: return !( (usable(lo) && cmpv(lo) > 0) || (usable(hi) && cmpv(hi) < 0) );
+    case qtl::op::less: case qtl::op::less_equal: return !( usable(lo) && cmpv(lo) > 0 );
+    case qtl::op::greater: case qtl::op::greater_equal: return !( usable(hi) && cmpv(hi) < 0 );
+    default: return true;
+    }
+  }
+  static const fastpred *vertex_fastpred(const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, dedup_state *ds){
+    if( !fast_vertices || !ds ){ return nullptr; }
+    if( !ds->fp_tried ){
+      ds->fp_tried = true;
+      if( e.has_value() ){ auto f = std::make_shared<fastpred>(); if( fast_compile(e.value(), *f) ){ ds->fp = f; } }
+    }
+    return ds->fp.get();
   }
   static recursive_generator<qtl::row> search_leaf(const lattice &l, path p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, dedup_state *ds=nullptr){
     TRACE(std::cerr << __PRETTY_FUNCTION__ << "(" << p << ") " << __LINE__ << '\n'; )

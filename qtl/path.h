@@ -1,4 +1,5 @@
 #pragma once
+#include <cstring>
 #include "interval.h"
 #include "out.h"
 #include "tree.h"
@@ -200,13 +201,72 @@ public:
     return s0 < s1;
   }
 #else
+  // Compares the encodings byte by byte without building them. The encoding of a path is
+  // the concatenation, over its intervals and each interval's two boundaries, of the
+  // boundary value's bytes followed by eof(ma()) (see path::operator lex::string,
+  // basic_interval::operator lex::string and basic_boundary::operator lex::string), and
+  // lex::string's < is a plain byte compare of those concatenations.
+  // check_compare: 0 = streaming compare, 1 = also build the strings and abort on any difference.
+  static inline int check_compare=0;
+  static inline unsigned long long compare_checked=0;
+  class byte_cursor{
+    const path &p;
+    size_t iv=0;   // interval index
+    int bd=0;      // boundary 0 or 1
+    int part=0;    // 0 = value bytes, 1 = eof bytes
+    std::string eofb;
+  public:
+    explicit byte_cursor(const path &p):p(p){}
+    // next nonempty piece, or an empty view at the end
+    std::string_view next(){
+      while(iv<p.size()){
+        const auto &b=p[iv][bd];
+        std::string_view r;
+        if(part==0){
+          const lex::string &t=b.value()._this; // what basic_boundary::operator lex::string appends
+          r = t._opt ? std::string_view(*t._opt) : t._this;
+          part=1;
+        }else{
+          eofb=(std::string)lex::eof((int)b.ma());
+          r=eofb;
+          part=0;
+          if(++bd==2){ bd=0; ++iv; }
+        }
+        if(!r.empty()){ return r; }
+      }
+      return {};
+    }
+  };
+  static bool streaming_less(const path &lhs, const path &rhs){
+    byte_cursor a(lhs), b(rhs);
+    std::string_view x=a.next(), y=b.next();
+    for(;;){
+      if(x.empty()){ return !y.empty(); }
+      if(y.empty()){ return false; }
+      size_t n=std::min(x.size(),y.size());
+      int c=std::memcmp(x.data(),y.data(),n);
+      if(c){ return c<0; }
+      x.remove_prefix(n);
+      y.remove_prefix(n);
+      if(x.empty()){ x=a.next(); }
+      if(y.empty()){ y=b.next(); }
+    }
+  }
   class lexicographical_less{
   public:
     /*constexpr*/ bool operator()(const path &lhs, const path &rhs) const
   {
-    lex::string s0 = lhs;
-    lex::string s1 = rhs;
-	return s0 < s1;
+    bool r=streaming_less(lhs,rhs);
+    if(check_compare){
+      lex::string s0 = lhs;
+      lex::string s1 = rhs;
+      ++compare_checked;
+      if(r != (s0 < s1)){
+        std::cerr << "path compare mismatch: " << lhs << " vs " << rhs << '\n';
+        std::abort();
+      }
+    }
+    return r;
   }
   }; // end class path::lexicographical_less
 #endif
