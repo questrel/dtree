@@ -1923,7 +1923,16 @@ public:
     root.m=rp->m=&i->map;
   }
   static void close(){
-    if( auto a=questrel::segment::a ){ if( !questrel::segment::read_only ){ a->release(); } a->close(); delete a; questrel::segment::a=nullptr; root.m=rp->m=&root; }
+    if( auto a=questrel::segment::a ){
+      if( questrel::segment::read_only ){ // a reader's splits live in ordinary memory, linked into the private copy of the file: free them
+        auto &M=*root.m;
+        for( auto it=M.begin(); it!=M.end(); ){
+          if( !questrel::segment::in_range(&*it) ){ it=M.erase(it); continue; }
+          if( it->second && !questrel::segment::in_range(it->second.get()) ){ it->second=nullptr; }
+          ++it;
+        }
+      }
+      if( !questrel::segment::read_only ){ a->release(); } a->close(); delete a; questrel::segment::a=nullptr; root.m=rp->m=&root; }
   }
   void save(const std::string &f="store.dat"){
     //TRACE(
