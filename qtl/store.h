@@ -2079,7 +2079,20 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
       TRACE(std::cerr <<  qtl::type_name<decltype(v->divs())>() << "\n"; )
 	auto d=choose(v->divs());
 	const fastpred *fp = vertex_fastpred(e, ds); // speed3: children tested on their split interval, before the path is built
-	for( auto s:v->divs()[d] ){
+	const splits &sp = v->divs()[d];
+	auto it = sp.begin();
+	fast_hull_t h; if( fp && fast_seek ){ h = fast_hull(*fp, d); } // speed4: seek (see fast_hull)
+	size_t below = 0;
+	if( h.lo ){
+	  auto lb = sp.div().lower_bound(boundary_t(*h.lo, qtl::sign(qtl::sign::minus)));
+	  if( fast_vertices == 2 ){ below = std::distance(sp.div().begin(), lb); }
+	  else if( lb != sp.div().begin() ){ it = splits::iterator(&sp, std::prev(lb), false); }
+	}
+	for( size_t k = 0; it != sp.end(); ++it, ++k ){
+	  auto s = *it;
+	  const bool above = h.hi && usable_bound(s.l().value()) && cmp_scalar(s.l().value(), *h.hi) > 0;
+	  if( above && fast_vertices != 2 ){ break; }
+	  if( above || k < below ){ ++vx_seek_skipped; if( fast_admit(*fp, p, d, &s) ){ ++vx_seek_wrong; } continue; }
 	  if( fp ){
 	    ++vx_fast;
 	    const bool pruned = !fast_admit(*fp, p, d, &s);
@@ -2266,6 +2279,49 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
     case qtl::op::greater: case qtl::op::greater_equal: return !( usable(hi) && cmpv(hi) < 0 );
     default: return true;
     }
+  }
+  // Seek (speed4). The children of a vertex split on column d are in order on d (the cut points are a std::set). fast_hull
+  // gives the bounds a fastpred puts on column d: a comparison on d bounds it, AND takes the tighter bounds, OR the looser
+  // (a part with no bound leaves that side open). Children wholly below lo (their upper cut < lo) are skipped with
+  // lower_bound on the cut points, and the loop stops at the first child wholly above hi (its lower cut > hi). Every child
+  // skipped this way is one fast_admit would prune. fast_seek: 0 off, 1 on; with fast_vertices == 2 nothing is skipped, and
+  // each child that would be is tested with fast_admit instead (vx_seek_skipped; vx_seek_wrong counts any it would keep).
+  static inline int fast_seek = 1;
+  static inline long vx_seek_skipped = 0, vx_seek_wrong = 0;
+  struct fast_hull_t{ std::optional<lex::scalar> lo, hi; };
+  static int cmp_scalar(const lex::scalar &a, const lex::scalar &b){ int c = static_cast<const lex::number&>(a).cmp(b); return (c > 0) - (c < 0); }
+  static bool usable_bound(const lex::scalar &x){ return !x.is_null() && !x.is_inf(); }
+  static fast_hull_t fast_hull(const fastpred &f, size_t d){
+    fast_hull_t r;
+    if( f.kind == 1 ){
+      for( const auto &s:f.sub ){
+        auto h = fast_hull(s, d);
+        if( h.lo && (!r.lo || cmp_scalar(*h.lo, *r.lo) > 0) ){ r.lo = h.lo; }
+        if( h.hi && (!r.hi || cmp_scalar(*h.hi, *r.hi) < 0) ){ r.hi = h.hi; }
+      }
+      return r;
+    }
+    if( f.kind == 2 ){
+      bool first = true;
+      for( const auto &s:f.sub ){
+        auto h = fast_hull(s, d);
+        if( first ){ r = h; first = false; continue; }
+        r.lo = (r.lo && h.lo) ? (cmp_scalar(*h.lo, *r.lo) < 0 ? h.lo : r.lo) : std::nullopt;
+        r.hi = (r.hi && h.hi) ? (cmp_scalar(*h.hi, *r.hi) > 0 ? h.hi : r.hi) : std::nullopt;
+      }
+      return r;
+    }
+    if( f.col != d || !usable_bound(f.v) ){ return r; }
+    qtl::op o = f.o;
+    if( f.flip ){ switch( o ){ case qtl::op::less: o=qtl::op::greater; break; case qtl::op::less_equal: o=qtl::op::greater_equal; break;
+                             case qtl::op::greater: o=qtl::op::less; break; case qtl::op::greater_equal: o=qtl::op::less_equal; break; default: break; } }
+    switch( o ){
+    case qtl::op::equal_to: r.lo = f.v; r.hi = f.v; break;
+    case qtl::op::less: case qtl::op::less_equal: r.hi = f.v; break;
+    case qtl::op::greater: case qtl::op::greater_equal: r.lo = f.v; break;
+    default: break;
+    }
+    return r;
   }
   static const fastpred *vertex_fastpred(const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, dedup_state *ds){
     if( !fast_vertices || !ds ){ return nullptr; }
