@@ -1382,7 +1382,7 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
       }
     auto r  = std::get<0>(*ki.v());
     auto j=i%p;
-    auto rp = std::partition(r.begin(), r.end(), [b, j](const row &r){ return r.size()<=j || r[j] < b; });
+    auto rp = std::stable_partition(r.begin(), r.end(), [b, j](const row &r){ return r.size()<=j || r[j] < b; });
     auto r0 = rows(r.begin(), rp);
     auto r1 = rows(rp, r.end());
     auto v0 = qtl::make_counted<vertex>(r0);
@@ -1552,7 +1552,7 @@ static inline void conjoin(path::optexpr &p, const qtl::expr &e){
         auto bnd = std::get<1>(b);
         auto v   = (*(l.m))[p];
         auto r   = v->log();
-        auto rp  = std::partition(r.begin(), r.end(), [bnd, i](const row &rw){ return rw.size()<=i || rw[i] < bnd; });
+        auto rp  = std::stable_partition(r.begin(), r.end(), [bnd, i](const row &rw){ return rw.size()<=i || rw[i] < bnd; });
         auto r0  = rows(r.begin(), rp);
         auto r1  = rows(rp, r.end());
         root[p + segment(i, interval({}, bnd))] = qtl::make_counted<vertex>(r0);
@@ -1732,7 +1732,7 @@ ld: symbol(s) not found for architecture x86_64
        NOTRACE(std::cerr << "v%p.path() " << (prefix() + v) % p.path() << "\n";);
        assert(p.v()->is_leaf());
        NOTRACE(std::cerr << "std::get<0>(*p.v()):" << std::get<0>(*p.v()) << "\n";);
-       { const row t=(prefix() + v) % p.path(); questrel::in_segment in_file; std::get<0>(*p.v()).push_back(t); } // only the stored copy is made in the file
+       { const row t=(prefix() + v) % p.path(); questrel::in_segment in_file; std::get<0>(*p.v()).push_back(t); sorted_leaves=false; if( img ){ img->sorted=0; } } // only the stored copy is made in the file
        NOTRACE(std::cerr << "std::get<0>(*p.v()):" << std::get<0>(*p.v()) << "\n";);
        NOTRACE(std::cerr << "*p.v()" << *p.v() << "\n";);
        NOTRACE(std::cerr << "root:" << root << "\n";);
@@ -1840,7 +1840,7 @@ freed by thread T0 here:
 
 	 */
        }
-       auto operator *(){
+       decltype(auto) operator *(){ // the stored row, not a copy: valid until ++
 	 return *base_it;
        }
      }; /* end class store::lval::iterator */
@@ -1902,7 +1902,15 @@ public:
   }
   // A store in a mapped file. create(): the (empty) store is built in FILE from now on. open(): the store in FILE is used at once, with
   // nothing read or converted; read-only opening maps it privately, so queries cannot change the file. close(): everything is in the file.
-  struct image { char magic[16]; uint32_t sizes[8]; lattice::base_map map; };
+  struct image { char magic[16]; uint32_t sizes[8]; lattice::base_map map; uint32_t sorted; };
+  static inline image *img=nullptr;
+  // Sorted leaves (experiment): while sorted_leaves is set, every leaf's rows are in ascending order, so a search can skip any stretch
+  // of a leaf whose first-column values the query rules out (search_leaf). Inserting clears it; sort_leaves() sets it; splits keep it.
+  static inline bool sorted_leaves=false;
+  static void sort_leaves(){
+    for( auto &[p,v] : *root.m ){ if( v && v->is_leaf() ){ auto &r=v->log(); std::sort(r.begin(),r.end()); } }
+    sorted_leaves=true; if( img && !questrel::segment::read_only ){ img->sorted=1; }
+  }
   static void sizes_of(uint32_t *s){ uint32_t t[8]={sizeof(image),sizeof(vertex),sizeof(row),sizeof(lex::scalar),sizeof(path),sizeof(splits),sizeof(boundary_t),sizeof(std::string)}; memcpy(s,t,sizeof t); }
   static void create(const std::string &f){
     if( questrel::segment::a ){ throw std::runtime_error("a store file is already open"); }
@@ -1913,7 +1921,7 @@ public:
     auto i=new (questrel::segment::a->allocate(sizeof(image))) image();
     memcpy(i->magic,"DTREE-MAPPED-1\0",16); sizes_of(i->sizes);
     questrel::segment::a->set_root(reinterpret_cast<char*>(i));
-    root.m=rp->m=&i->map;
+    root.m=rp->m=&i->map; img=i; sorted_leaves=false;
   }
   static void open(const std::string &f, bool read_only=true){
     if( questrel::segment::a ){ throw std::runtime_error("a store file is already open"); }
@@ -1923,7 +1931,7 @@ public:
     if( !i || memcmp(i->magic,"DTREE-MAPPED-1\0",16) || memcmp(i->sizes,s,sizeof s) ){ throw std::runtime_error(f+" is not a dtree file made by a program with this data layout"); }
     questrel::segment::read_only=read_only; questrel::segment::a=a; questrel::register_with_leak_checker(a);
     if( !read_only ){ a->hold(); }
-    root.m=rp->m=&i->map;
+    root.m=rp->m=&i->map; img=i; sorted_leaves=i->sorted;
   }
   static void close(){
     if( auto a=questrel::segment::a ){
@@ -1935,7 +1943,7 @@ public:
           ++it;
         }
       }
-      if( !questrel::segment::read_only ){ a->release(); } a->close(); delete a; questrel::segment::a=nullptr; root.m=rp->m=&root; }
+      if( !questrel::segment::read_only ){ a->release(); } a->close(); delete a; questrel::segment::a=nullptr; root.m=rp->m=&root; img=nullptr; }
   }
   void save(const std::string &f="store.dat"){
     //TRACE(
@@ -2116,7 +2124,7 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
     // Speed branch: the duplicates are removed in search_leaf (see dedup_state), not by encoding every row here.
     dedup_state ds;
     const auto re = e.range_form(); // what interior vertices are tested against
-    for( auto r : search_vertex(l,p,e,re,&ds) ){
+    for( auto &r : search_vertex(l,p,e,re,&ds) ){ // by reference: the row stored in the leaf
       if( r.size() < prefix.size() || !std::equal(prefix.begin(), prefix.end(), r.begin()) ){ continue; }
       co_yield r;
     }
@@ -2196,6 +2204,32 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
     default: return std::nullopt;
     }
   }
+  // The stretch [lo,hi) of a sorted leaf where column 0 can satisfy a fast predicate (rows sort by column 0 first; a row without
+  // column 0 sorts first and never satisfies a comparison on it). AND intersects, OR takes the hull, other columns leave it open.
+  static std::pair<size_t,size_t> fast_range0(const fastpred &f, const rows &r){
+    const size_t n = r.size();
+    auto lt = [](const row &x, const lex::scalar &v){ return x.empty() || static_cast<const lex::number&>(x[0]).cmp(v) < 0; };
+    auto le = [](const row &x, const lex::scalar &v){ return x.empty() || static_cast<const lex::number&>(x[0]).cmp(v) <= 0; };
+    auto lower = [&](const lex::scalar &v){ size_t a=0, b=n; while( a<b ){ size_t m=a+(b-a)/2; if( lt(r[m],v) ){ a=m+1; }else{ b=m; } } return a; };
+    auto upper = [&](const lex::scalar &v){ size_t a=0, b=n; while( a<b ){ size_t m=a+(b-a)/2; if( le(r[m],v) ){ a=m+1; }else{ b=m; } } return a; };
+    if( f.kind == 1 || f.kind == 2 ){
+      size_t lo = f.kind==1 ? 0 : n, hi = f.kind==1 ? n : 0;
+      for( const auto &s:f.sub ){ auto [a,b] = fast_range0(s, r); if( f.kind==1 ){ lo=std::max(lo,a); hi=std::min(hi,b); }else if( a<b ){ lo=std::min(lo,a); hi=std::max(hi,b); } }
+      return lo<hi ? std::pair<size_t,size_t>{lo,hi} : std::pair<size_t,size_t>{0,0};
+    }
+    if( f.col != 0 ){ return {0,n}; }
+    qtl::op o = f.o;
+    if( f.flip ){ switch( o ){ case qtl::op::less: o=qtl::op::greater; break; case qtl::op::less_equal: o=qtl::op::greater_equal; break;
+                             case qtl::op::greater: o=qtl::op::less; break; case qtl::op::greater_equal: o=qtl::op::less_equal; break; default: break; } }
+    switch( o ){
+    case qtl::op::equal_to: return {lower(f.v), upper(f.v)};
+    case qtl::op::less: return {0, lower(f.v)};
+    case qtl::op::less_equal: return {0, upper(f.v)};
+    case qtl::op::greater: return {upper(f.v), n};
+    case qtl::op::greater_equal: return {lower(f.v), n};
+    default: return {0,n};
+    }
+  }
   static recursive_generator<qtl::row> search_leaf(const lattice &l, path p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, dedup_state *ds=nullptr){
     TRACE(std::cerr << __PRETTY_FUNCTION__ << "(" << p << ") " << __LINE__ << '\n'; )
       auto v = (*(l.m))[p];
@@ -2203,10 +2237,35 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
       // for the life of this frame; the leaf must not be changed while a query is reading it (split_leaf below runs after the loop).
       if( ds ){ if( !ds->leaves.insert((const void*)&*v).second ){ co_return; } ds->keep.push_back(v); }
       const auto &r = v->log();
-      std::unordered_multimap<size_t,size_t> here; size_t idx=0; // rows of this leaf already returned: hash -> index in r
+      std::unordered_multimap<size_t,size_t> here; // unsorted leaf: rows of this leaf already returned, hash -> index in r
       sample<row> pass, fail;
       fastpred fp; const bool fast = fast_rows && e.has_value() && fast_compile(e.value(), fp);
-      for( const auto &i:r ){
+      // The stretches of the leaf to read. Unsorted: all of it. Sorted (sort_leaves()): with a fast predicate, the stretch where column 0
+      // can satisfy it, found by two binary searches; otherwise the leaf is halved and stretches whose column-0 range the query rules
+      // out are skipped. Pinned columns are left out of stored rows, so a leaf under a pinned path is read whole.
+      std::vector<std::pair<size_t,size_t>> spans;
+      bool pinned=false; for( const auto &x : p ){ if( x.is_point() ){ pinned=true; } }
+      const bool sorted_read = sorted_leaves && !pinned;
+      if( !sorted_read ){ spans.push_back({0,r.size()}); }
+      else if( fast ){
+        auto sp = fast_range0(fp, r); spans.push_back(sp);
+        if( fast_rows == 2 ){ for( size_t k=0; k<r.size(); ++k ){ if( (k<sp.first || k>=sp.second) && (path(),r[k]).satisfies(e) == kleen::T ){ ++fast_mismatch; } } }
+      }else{
+        const auto re = e.range_form();
+        std::vector<std::pair<size_t,size_t>> todo{{0,r.size()}};
+        while( !todo.empty() ){
+          auto [a,b] = todo.back(); todo.pop_back();
+          if( b-a > 16 && r[a].size() && r[b-1].size() ){
+            auto I = qtl::interval(lex::scalar(r[a][0]), qtl::infi, lex::scalar(r[b-1][0]), qtl::supre);
+            if( re.admits(path() + segment(0, I)) == kleen::F ){ continue; }
+            size_t m = a + (b-a)/2; todo.push_back({m,b}); todo.push_back({a,m}); continue;
+          }
+          if( !spans.empty() && spans.back().second == a ){ spans.back().second = b; } else { spans.push_back({a,b}); }
+        }
+      }
+      size_t last = (size_t)-1; // sorted leaf: the row last returned (equal rows are next to each other)
+      for( auto [sa,sb] : spans ) for( size_t idx=sa; idx<sb; ++idx ){
+        const auto &i = r[idx];
 	TRACE(std::cerr << "i = " << i << "\n"; );
 	//	TRACE(std::cerr << "path(),i) = " << (path(),i) << "\n"; );
 	++traversal_stats::leaf_rows_evaluated;
@@ -2226,15 +2285,18 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
 	  bool dup=false;
 	  if( ds ){
 	    if( ds->dag ){ dup = !ds->seen.insert(lex::string::_string((lex::string)row(i))).second; }
+	    else if( sorted_read ){ dup = last != (size_t)-1 && r[last]==i; if( !dup ){ last=idx; } }
 	    else{ size_t h=row_hash(i); auto [a,b]=here.equal_range(h); for( ; a!=b && !dup; ++a ){ dup = r[a->second]==i; } if( !dup ){ here.emplace(h,idx); } }
 	  }
-	  if( !dup ){ row x = i; co_yield x; }
+	  // The stored row itself is yielded, not a copy: the generator passes a pointer, and the caller copies only if it wants to.
+	  // The caller must not change it, and it is valid until the search goes on to the next row.
+	  if( !dup ){ co_yield const_cast<row&>(i); }
 	}else{
 	  fail.push_back(i);
 	  TRACE(std::cerr << "fail(" << i << ")" << '\n';)
         }
-	idx++;
       }
+      if( sorted_read ){ co_return; } // no split: with binary search a leaf needs none
       // Phase2 C2b.2b: on leaf exhaustion, teach the store where to split
       // (mirrors upstream operator++'s trigger, upstream:2185-2189) -- fires
       // once per full leaf traversal here (the coroutine iterates a leaf to

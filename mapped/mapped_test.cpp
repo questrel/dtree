@@ -59,6 +59,9 @@ int main(int c, char** v) {
             long n = atol(v[3]); double t = now(); S::create(v[2]); S db;
             for (auto& [w, k] : rowsOf(n)) db[qtl::row()] = qtl::row{lex::scalar(w), lex::scalar(k)};
             printf("build: %ld rows inserted in %.2f s\n", n, now() - t);
+#ifdef SORTED
+            t = now(); S::sort_leaves(); printf("build: leaves sorted in %.2f s\n", now() - t);
+#endif
             printf("build: queries in the writable file (they may split leaves; the splits are kept in the file)\n"); int bad = run(db, n, true);
             printf("build: %zu vertices\n", S::root.m->size()); t = now(); S::close(); printf("build: closed in %.2f s\n", now() - t); return bad ? 1 : 0;
         }
