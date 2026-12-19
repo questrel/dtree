@@ -1855,6 +1855,12 @@ freed by thread T0 here:
 	 TRACE( std::cerr << __PRETTY_FUNCTION__ << ":" << __LINE__ << "\n"; )
 	   return iterator();
      }
+     // Span search (span branch): fn(const row *first, size_t n) for each stretch of matching rows, the same rows in the same
+     // order as begin()..end(); see store::span_search.
+     template<class F> void for_each_span(F &&fn){
+       const auto e = this->predicate.expr(); const row pre = this->predicate.prefix();
+       span_search(*(this->l), e, pre, fn);
+     }
    }; /* end class store::lval */
 public:
    /* index by expression or vector */
@@ -2431,6 +2437,87 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
       split_leaf(l, p, e, pass, fail);
     TRACE( std::cerr << __FUNCTION__ << " co_return;\n"; )
       co_return;
+  }
+  // Span search (span branch). The iterator's chain (dedup_search -> search_vertex -> search_leaf) hands every row up through a
+  // coroutine resume at each level; on the 100,000-record test that was about 55% of the time. span_search walks the same vertices
+  // with the same pruning and seek as plain recursive calls, and gives the caller each sorted leaf's matching rows as stretches of
+  // consecutive rows in the leaf: fn(const row *first, size_t n). A leaf it cannot read that way (unsorted or under a pinned path,
+  // a query with no fast predicate, a DAG, fast_rows checking, a prefix) goes through search_leaf, one row at a time as fn(&row, 1).
+  // The rows and their order are the iterator's. The rows are the stored ones: valid until the store is changed.
+  static inline int span_reads = 1; // 0: every leaf through search_leaf
+  static inline long span_leaves = 0, span_fallback_leaves = 0;
+  using span_expr = qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>>;
+  template<class F> static void span_search(const lattice &l, const span_expr &e, const row &prefix, F &fn){
+    dedup_state ds; const auto re = e.range_form();
+    span_vertex(l, path(), e, re, ds, prefix, fn);
+  }
+  template<class F, class RE> static void span_vertex(const lattice &l, const path &p, const span_expr &e, const RE &re, dedup_state &ds, const row &prefix, F &fn){
+    ++traversal_stats::vertices_visited;
+    auto at=(*(l.m)).find(p);
+    if( at==(*(l.m)).end() || !at->second ){ return; }
+    auto v=at->second;
+    if( v->is_leaf() ){ span_leaf(l, p, e, ds, v, prefix, fn); return; }
+    if( !ds.dag ){ size_t n=0; for( const auto &s:v->divs() ){ n += !s.div().empty(); } if( n>1 ){ ds.dag=true; } }
+    auto d=choose(v->divs());
+    const fastpred *fp = vertex_fastpred(e, &ds);
+    const splits &sp = v->divs()[d];
+    auto it = sp.begin();
+    fast_hull_t h; if( fp && fast_seek ){ h = fast_hull(*fp, d); }
+    size_t below = 0;
+    if( h.lo ){
+      auto lb = sp.div().lower_bound(boundary_t(*h.lo, qtl::sign(qtl::sign::minus)));
+      if( fast_vertices == 2 ){ below = std::distance(sp.div().begin(), lb); }
+      else if( lb != sp.div().begin() ){ it = splits::iterator(&sp, std::prev(lb), false); }
+    }
+    for( size_t k = 0; it != sp.end(); ++it, ++k ){
+      auto s = *it;
+      const bool above = h.hi && usable_bound(s.l().value()) && cmp_scalar(s.l().value(), *h.hi) > 0;
+      if( above && fast_vertices != 2 ){ break; }
+      if( above || k < below ){ ++vx_seek_skipped; if( fast_admit(*fp, p, d, &s) ){ ++vx_seek_wrong; } continue; }
+      if( fp ){
+        ++vx_fast;
+        const bool pruned = !fast_admit(*fp, p, d, &s);
+        if( fast_vertices == 2 ){ const bool g = re.admits(p+segment(d,s)) == kleen::F; if( pruned && !g ){ ++vx_only_fast; } if( !pruned && g ){ ++vx_only_general; } }
+        if( pruned ){ ++vx_fast_pruned; ++traversal_stats::vertices_pruned; continue; }
+      }
+      auto p2 = p+segment(d,s);
+      if( !fp ){ ++vx_general; if( re.admits(p2) == kleen::F ){ ++traversal_stats::vertices_pruned; continue; } }
+      span_vertex(l, p2, e, re, ds, prefix, fn);
+    }
+  }
+  template<class F> static void span_leaf(const lattice &l, const path &p, const span_expr &e, dedup_state &ds, qtl::counted_ptr<vertex> v, const row &prefix, F &fn){
+    bool pinned=false; for( const auto &x : p ){ if( x.is_point() ){ pinned=true; } }
+    const fastpred *fp = nullptr;
+    if( span_reads && sorted_leaves && !pinned && fast_rows == 1 && !ds.dag && prefix.empty() && e.has_value() ){
+      if( !ds.fp_tried ){ ds.fp_tried = true; auto f = std::make_shared<fastpred>(); if( fast_compile(e.value(), *f) ){ ds.fp = f; } }
+      fp = ds.fp.get();
+    }
+    if( !fp ){ // one row at a time, as the iterator does
+      ++span_fallback_leaves;
+      for( auto &r : search_leaf(l, p, e, &ds, v) ){
+        if( r.size() < prefix.size() || !std::equal(prefix.begin(), prefix.end(), r.begin()) ){ continue; }
+        fn((const row*)&r, (size_t)1);
+      }
+      return;
+    }
+    if( !ds.leaves.insert((const void*)&*v).second ){ return; }
+    ds.keep.push_back(v); ++span_leaves;
+    const auto &r = v->log();
+    auto [sa,sb] = fast_range0(*fp, r);
+    const bool exact = leaf_exact && fast_exact0(*fp);
+    const row *base = r.data();
+    size_t run = sa, last = (size_t)-1; // run: where the current stretch began; last: the row last returned (equal rows are adjacent)
+    auto flush = [&](size_t end){ if( end > run ){ traversal_stats::rows_yielded += end-run; fn(base+run, end-run); } };
+    for( size_t idx=sa; idx<sb; ++idx ){
+      const auto &i = r[idx];
+      bool ok;
+      if( exact && i.size() && !i[0].is_null() ){ ok = true; ++leaf_exact_rows; ++fast_used; }
+      else{ auto fr = fast_eval(*fp, i); if( fr ){ ++fast_used; ok = *fr; }else{ ++fast_fallback; ok = (path(),i).satisfies(e) == kleen::T; } }
+      if( ok && last != (size_t)-1 && r[last]==i ){ ok = false; } // a duplicate of the row before it
+      if( ok ){ last = idx; }else{ flush(idx); run = idx+1; }
+    }
+    flush(sb);
+    traversal_stats::leaf_rows_evaluated += sb > sa ? sb-sa : 0;
   }
 }; // end class store
     //using expr=store::expr;
