@@ -37,8 +37,11 @@ static value rand_value() {
     null, (int64_t)-3, (int64_t)-1, (int64_t)0, (int64_t)1, (int64_t)2, (int64_t)3, (int64_t)((1LL << 53) + 1), (int64_t)(1LL << 60),
     (int64_t)((1LL << 60) + 1), (int64_t)(-(1LL << 60) - 1), std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::min(),
     -2.5, 0.5, 2.0, 3.0, -0.0, 1e300, -1e300, (double)(1LL << 60), 9223372036854775808.0, 2.75,
+    (int64_t)12345, (int64_t)((1LL << 53) - 1), (int64_t)(-(1LL << 53) - 1), (int64_t)(-(1LL << 53) - 3), (int64_t)((1LL << 62) + 3),
+    std::numeric_limits<int64_t>::min() + 1, std::numeric_limits<int64_t>::max() - 1, 1e-300, -1e-300, 5e-324, 0.1, -0.1, 12345.0,
+    (double)(1LL << 53), -9223372036854775808.0, 4.9e-324 * 3, 1.0 / 0.0, -1.0 / 0.0,
     string(""), string("a"), string("ab"), string("abc"), string("b"), string("\xff"), string("a\xff"), string("\xff\xff"), string("ba"),
-    string("\0a", 2), string("a\0", 2) };
+    string("\0a", 2), string("a\0", 2), string(300, 'q'), string(200, 'z') }; // long keys: rows in the long form
   return pool[pick(pool.size())];
 }
 static table::row rand_row() { table::row r(pick(5)); for (auto &v : r) v = rand_value(); return r; }
@@ -111,6 +114,22 @@ int main(int c, char **v) {
     int want = kind_a != kind_b ? (kind_a < kind_b ? -1 : 1) : kind_a == 0 ? 0 : ref_cmp(a, op::lt, b) == T ? -1 : ref_cmp(a, op::eq, b) == T ? 0 : 1;
     if (k != want && bad++ < 10) printf("order %s vs %s: keys %d, values %d\n", repr(a).c_str(), repr(b).c_str(), k, want);
   }
+  // 1b. random numbers of every size, ints against doubles, and how long the keys are
+  { long kb = 0; size_t len[12] = {};
+    auto rnum = [&]() -> value {
+      uint64_t r = rng(); int s = pick(64);
+      if (pick(2)) { int64_t x = (int64_t)(r >> s); return pick(2) ? x : -x; }
+      double d; memcpy(&d, &r, 8); if (d != d) d = (double)(int64_t)r; return d;
+    };
+    for (int i = 0; i < 1000000; ++i) {
+      value a = rnum(), b = pick(4) ? rnum() : (a.index() == 1 ? value((double)std::get<1>(a)) : a.index() == 2 && std::get<2>(a) > -9e18 && std::get<2>(a) < 9e18 ? value((int64_t)std::get<2>(a)) : rnum());
+      std::string ka = key_of(a), kb2 = key_of(b); ++len[ka.size()];
+      if (repr(value_of(ka)) != repr(norm(a))) { if (kb++ < 10) printf("round trip %s -> %s\n", repr(a).c_str(), repr(value_of(ka)).c_str()); }
+      int k = std::string_view(ka).compare(kb2); k = k < 0 ? -1 : k > 0;
+      int want = ref_cmp(a, op::lt, b) == T ? -1 : ref_cmp(a, op::eq, b) == T ? 0 : 1;
+      if (k != want && kb++ < 10) printf("order %s vs %s: keys %d, values %d\n", repr(a).c_str(), repr(b).c_str(), k, want);
+    }
+    printf("random numbers: %ld wrong; key lengths", kb); for (int i = 2; i < 12; ++i) printf(" %d:%zu", i, len[i]); printf("\n"); bad += kb; }
   printf("keys: %ld wrong\n", bad);
   // 2. tables
   bool in_file = c > 4 && string(v[4]) == "file"; remove(file.c_str());

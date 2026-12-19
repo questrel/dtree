@@ -45,24 +45,31 @@ Every value is stored as an order-preserving byte key, so every comparison is a 
 | Kind | Key |
 |---|---|
 | null | the empty key |
-| number | tag `0x20`, then the nearest double in sign-flipped big-endian (8 bytes), then the exact remainder of an integer that the double cannot hold (8 bytes, sign-flipped big-endian) |
+| number | tag `0x20`, then D, the largest double not above the number, sign-flipped big-endian with its trailing zero bytes dropped (1 to 8 bytes); an int64 that no double holds (beyond 2^53) adds what is left over, 1 to 2047, as 2 bytes after all 8 bytes of D |
 | text | tag `0x40`, then the bytes |
 
 So nulls sort first, then all numbers, then all text. Every key of one kind lies in `[tag, tag+1)`.
 
+A number key is 2 to 11 bytes: 12345 is `20 c0 c8 1c 80` (5 bytes), 0 is `20 80`, 0.5 is `20 bf e0`. Dropping trailing zeros keeps the
+order, because where two keys first differ and one has run out, the shorter one had zeros there. Taking D at or below the number, never
+above it, means the remainder only ever raises it: D < (D, r) < the next double. So an int64 and a double still compare as the
+numbers they are. (The first version took the nearest double and a signed 8-byte remainder, 17 bytes for every number.)
+
 ### The row layout
 
 The run and the insert buffer store rows the same way:
-- `u32 n`;
-- `u32 end[n]`, the ends of the n keys;
-- the keys, padded to 4 bytes.
+- short form, when n < 128 and the keys total under 256 bytes: `u8 n`, `u8 end[n]` (the ends of the keys), the keys;
+- long form otherwise: the byte `0x80`, `u32 n`, `u32 end[n]`, the keys;
+- no padding in either.
 
-Column c of a row is therefore found in O(1).
+A posting row (a word and a record number) has 3 header bytes; the first version had 12 plus padding. Column c is found in one step
+in both forms. (A varint header, the same size, was tried first: walking it on every row made searches about 50% slower.) A row
+has one form only, decided by its keys, so equal rows have equal bytes.
 
 ### The sorted run
 
 The sorted run is one block, read in place.
-- **Header:** `"CTREE001"`, nrows, ncols, bytes, and where each section starts.
+- **Header:** `"CTREE004"`, nrows, ncols, bytes, and where each section starts.
 - **Row offsets:** `u64 rowoff[nrows+1]`.
 - **Rows:** in lexicographic order of their keys, column by column.
 - **One list per column c ≥ 1:** `u32` row numbers of the rows whose column c is not null, sorted by (key, row number).
@@ -75,7 +82,7 @@ There are no pointers inside the run, only offsets from its start.
 - **Deleted rows:** one bit per row of the run, set by `erase` until the next merge.
 - **The insert buffer:** records of `u32 live` followed by a row, appended. On opening, a hash map of the live buffered rows is
   rebuilt in memory; it is used to refuse duplicates.
-- **The state record:** "CTREE002", plus a pointer and a size for each block above. In a file, it is the allocator's root.
+- **The state record:** "CTREE003", plus a pointer and a size for each block above. In a file, it is the allocator's root.
 
 ### In a file
 
@@ -148,33 +155,37 @@ points, and its indexes are complete from the start.
 ## 7. Status and results
 
 - **Correctness:** `ctree/ctreetest.cpp` checks ctree against a brute-force reference that shares no code with it (values compared
-  as long double and bytes, three-valued logic, a std::map of rows). It uses random rows of up to 4 columns, with nulls, ints near
+  as long double and bytes, three-valued logic, a std::map of rows). It uses random rows of up to 4 columns (and keys of 200 and 300 bytes, so rows take the long form), with nulls, ints near
   2^53, 2^60 and the int64 limits, doubles including -0.0 and 1e300, and text with 0x00 and 0xff bytes. It runs random queries of
   depth 3 over all seven operators with AND, OR and NOT, while doing inserts, erases, merges and bulk loads; in file mode the table
   is also closed and reopened, some of the time read-only.
-  - Key order and round trip: 200,000 random pairs, 0 wrong.
+  - Key order and round trip: 200,000 random pairs of chosen values, and 1,000,000 pairs of random int64s and doubles of every
+    size (ints against doubles, equal values among them), 0 wrong.
   - Tables: 300 rounds × 3 seeds in memory and 300 × 3 in a file (90,000 queries each way), 0 wrong; shorter runs on
     other seeds, 0 wrong.
 - **Speed:** our full-text search on 100,000 records (2,722,059 rows of (word, record)), the same 15 queries as the dtree tests,
-  pinned to nuc13's P-cores, best of three. All answers are the same as our index's.
+  pinned to nuc13's P-cores, nuc13 at load 20 (so timings vary by about 30% from run to run), four runs. All answers are the same as
+  our index's.
 
   | | Index lookups, 15 queries |
   |---|---|
-  | our index (mkidx, compressed postings) | 0.48 ms |
-  | ctree, in memory | 1.80 ms |
-  | ctree, mapped file, first pass after opening | 3.5 ms |
-  | ctree, mapped file, repeat | 1.9 ms |
-  | dtree speed4, nested tree, sorted leaves | 14.9 ms |
-  | dtree speed4, flat tree, sorted leaves | 15.3 ms |
+  | our index (mkidx, compressed postings) | 0.42 to 0.54 ms |
+  | ctree, in memory, compact keys (18 Dec, evening) | 1.2 to 1.7 ms |
+  | ctree, in memory, first version | 1.5 to 2.0 ms |
+  | ctree, mapped file, first pass after opening, compact / first version | 2.3 to 2.6 / 3.4 to 3.6 ms |
+  | ctree, mapped file, repeat, compact / first version | 1.7 to 1.8 / 2.0 to 2.1 ms |
+  | dtree speed5, sorted leaves, record numbers as 7-digit text read in place (same load) | 13.7 to 15.7 ms |
+  | dtree speed5, sorted leaves, record numbers as plain text, as before (same load) | 20 to 25 ms |
   | dtree before the speed work | 747 ms |
 
   - Opening the 135 MB file: 0.04 to 0.05 ms.
-  - Building it with bulk_load: 5.2 s, of which encoding takes 1.0 s.
+  - Building with bulk_load: 4.0 to 5.2 s, of which encoding takes 0.6 to 0.8 s (1.0 s with 17-byte number keys).
+  - Memory while building: +420 MB, against +707 MB with the first version's keys and rows.
   - Reading every row back from the file matched our index: 2,722,059 rows, identical.
-  - The remaining gap to our index is size. A posting row here takes about 36 bytes (a 17-byte number key, the word, and the
-    row header), against 1 to 2 bytes per posting in our compressed postings. So "the" (50,689 hits) reads about 1.8 MB where
-    our index reads about 60 KB.
-
+  - A posting row is now about 15 bytes (3 header bytes, the word, a 5-byte record number) plus its 8-byte offset, against about
+    36 + 8 in the first version. Per returned row, a word lookup costs about 6 ns (ctree/ctlook.cpp); our index decodes a posting
+    in about 1 ns. What is left is the per-row work (the callback and decoding the number), not memory traffic: the first compact
+    version read half the bytes and was 50% slower, because it walked a varint header on every row.
 ## 8. Building
 
 ```
@@ -187,8 +198,9 @@ g++ -O2 -std=c++17 -iquote qtl -o ctreetest ctree/ctreetest.cpp     # -iquote, n
 1. Done: the class, the randomized test and the full-text benchmark (`ctree/ctfts.cpp`, which needs our search code, srch.inc, to
    build).
 2. Next, if wanted:
-   - a compact number key: variable length, 1 to 9 bytes, still order-preserving; with the row header packed, a posting row would
-     shrink from about 36 bytes to about 12, which closes most of the gap to our index;
+   - done 18 Dec: the compact number key (2 to 11 bytes, 5 for a record number) and the 3-byte row header;
+   - u32 row offsets when a run is under 4 GB (8 bytes a row now);
+   - a batch read for exact stretches: hand the caller a run of rows at once instead of one callback per row;
    - a column-0 directory: each distinct column-0 key stored once, with its run of rows, as our index's word list does;
    - multi-column ordering of results (return rows ordered by any column without sorting, from that column's list);
    - a crash-safe merge: write the new run, then switch the root's pointers in one store, and keep the old blocks until then;

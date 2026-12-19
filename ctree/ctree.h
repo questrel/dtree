@@ -35,6 +35,7 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
+#include <cmath>
 #include <cstring>
 #include <fcntl.h>
 #include <functional>
@@ -60,9 +61,12 @@ using value = std::variant<null_t, int64_t, double, std::string>;
 inline const value null{};
 
 // A key is the value's bytes in an order that memcmp (std::string_view::compare) gets right: the empty key is null, then all
-// numbers (tag 0x20), then all text (tag 0x40). A number is 0x20, the nearest double with its sign flipped for byte order (8 bytes,
-// big-endian), then the exact remainder of an integer that the double cannot hold (8 bytes, big-endian, sign flipped), so int64 and
-// double compare as the numbers they are. Text is 0x40 followed by its bytes.
+// numbers (tag 0x20), then all text (tag 0x40). Text is 0x40 followed by its bytes. A number is 0x20, then D, the largest double
+// not above it, with its sign flipped for byte order (big-endian) and its trailing zero bytes dropped, so small whole numbers and
+// short fractions take 1 to 4 bytes (12345 is 20 c0 c8 1c 80). An int64 that no double holds exactly (beyond 2^53) adds what is
+// left over, 1 to 2047, as 2 bytes after the whole 8 bytes of D. Dropping trailing zeros keeps the order: of two keys that first
+// differ where one has run out, the shorter had zeros there. And since D is never above the number, the remainder only ever
+// raises it: (D) < (D, r) < the next double. So int64 and double compare as the numbers they are, by memcmp.
 enum : unsigned char { TAG_NUM = 0x20, TAG_TEXT = 0x40 };
 
 namespace detail {
@@ -74,18 +78,31 @@ inline uint64_t flip_double(double d) {
   return (b >> 63) ? ~b : b | (uint64_t(1) << 63);
 }
 inline double unflip_double(uint64_t b) { b = (b >> 63) ? b & ~(uint64_t(1) << 63) : ~b; double d; memcpy(&d, &b, 8); return d; }
-inline std::string num_key(double d, int64_t rem) {
-  std::string s(1, (char)TAG_NUM); put64(s, flip_double(d)); put64(s, (uint64_t)rem ^ (uint64_t(1) << 63)); return s;
+inline std::string num_key(double d, unsigned rem) {
+  uint64_t f = flip_double(d); char b[12]; b[0] = (char)TAG_NUM;
+  for (int i = 0; i < 8; ++i) b[1 + i] = (char)(unsigned char)(f >> (56 - 8 * i));
+  if (rem) { b[9] = (char)(rem >> 8); b[10] = (char)rem; return std::string(b, 11); }
+  size_t n = 9; while (n > 1 && b[n - 1] == 0) --n; // never all zero: that would be a NaN
+  return std::string(b, n);
 }
+// A number key back: D and the remainder. False if the key is not a number.
+inline bool num_parts(std::string_view k, double &d, unsigned &rem) {
+  if (k.size() < 2 || (unsigned char)k[0] != TAG_NUM) return false;
+  if (k.size() == 11) { d = unflip_double(get64(k.data() + 1)); rem = (unsigned char)k[9] << 8 | (unsigned char)k[10]; return true; }
+  if (k.size() > 9) return false;
+  char b[8] = {}; memcpy(b, k.data() + 1, k.size() - 1);
+  d = unflip_double(get64(b)); rem = 0; return true;
+}
+inline bool int_valued(double d) { return d >= -9223372036854775808.0 && d < 9223372036854775808.0 && d == (double)(int64_t)d; }
 } // namespace detail
 
 inline std::string key_of(const value &v) {
   switch (v.index()) {
   case 0: return {};
-  case 1: { // the nearest double, and what is left over (exact in __int128; |rem| < 2^11 for any int64)
+  case 1: { // the largest double not above i, and what is left over (exact in __int128; under 2^11 for any int64)
     int64_t i = std::get<1>(v); double d = (double)i;
-    __int128 rem = (__int128)i - (__int128)d; // d is integral here, and fits in __int128
-    return detail::num_key(d, (int64_t)rem);
+    if ((__int128)d > (__int128)i) d = std::nextafter(d, -INFINITY); // rounded up: take the double below (still integral here)
+    return detail::num_key(d, (unsigned)((__int128)i - (__int128)d));
   }
   case 2: {
     double d = std::get<2>(v);
@@ -99,10 +116,9 @@ inline std::string key_of(const value &v) {
 inline value value_of(std::string_view k) {
   if (k.empty()) return null;
   if ((unsigned char)k[0] == TAG_TEXT) return std::string(k.substr(1));
-  double d = detail::unflip_double(detail::get64(k.data() + 1));
-  int64_t rem = (int64_t)(detail::get64(k.data() + 9) ^ (uint64_t(1) << 63));
-  if (rem != 0) return (int64_t)((__int128)d + rem); // an integer beyond 2^53: d is integral, up to 2^63
-  if (d >= -9223372036854775808.0 && d < 9223372036854775808.0 && d == (double)(int64_t)d) return (int64_t)d;
+  double d = 0; unsigned rem = 0; detail::num_parts(k, d, rem);
+  if (rem) return (int64_t)((__int128)d + rem); // an integer beyond 2^53: d is integral, below 2^63
+  if (detail::int_valued(d)) return (int64_t)d;
   return d;
 }
 // Keys bounding a kind of value: [kind_lo, kind_hi) holds every key of that kind.
@@ -252,17 +268,27 @@ inline expr simplify(expr e) {
 // buffer, and the small state record that points to them, kept as the allocator's root. The allocator maps the file at the same
 // address in every process, so opening a table is mapping the file and nothing else, and every change is made in the file itself.
 namespace detail {
-// One row as stored, in the run and in the insert buffer alike: u32 n, u32 end[n] (ends of the n keys, from the start of the keys),
-// the keys, padded to a multiple of 4 bytes.
+// One row as stored, in the run and in the insert buffer alike, packed with no padding. Short form, when n < 128 and the keys
+// total under 256 bytes: u8 n, u8 end[n] (the ends of the n keys, from the start of the keys), the keys; a posting row (a word and
+// a record number) has 3 header bytes. Long form otherwise: u8 0x80, u32 n, u32 end[n], the keys. Either way column c is found in
+// one step.
 struct row_at {
   const char *p = nullptr;
-  uint32_t width() const { uint32_t n; memcpy(&n, p, 4); return n; }
+  bool small() const { return !((unsigned char)*p & 0x80); }
+  uint32_t width() const { if (small()) return (unsigned char)*p; uint32_t n; memcpy(&n, p + 1, 4); return n; }
   std::string_view key(size_t c) const {
-    uint32_t n = width(); if (c >= n) return {};
-    const uint32_t *end = (const uint32_t *)(p + 4); const char *k = p + 4 + 4 * (size_t)n;
-    uint32_t b = c ? end[c - 1] : 0; return std::string_view(k + b, end[c] - b);
+    if (small()) {
+      const unsigned char *q = (const unsigned char *)p; uint32_t n = q[0]; if (c >= n) return {};
+      uint32_t b = c ? q[c] : 0; return std::string_view(p + 1 + n + b, q[1 + c] - b);
+    }
+    uint32_t n; memcpy(&n, p + 1, 4); if (c >= n) return {};
+    uint32_t b = 0, e; if (c) memcpy(&b, p + 5 + 4 * (c - 1), 4); memcpy(&e, p + 5 + 4 * c, 4);
+    return std::string_view(p + 5 + 4 * (size_t)n + b, e - b);
   }
-  size_t bytes() const { uint32_t n = width(); const uint32_t *end = (const uint32_t *)(p + 4); return (4 + 4 * (size_t)n + (n ? end[n - 1] : 0) + 3) & ~size_t(3); }
+  size_t bytes() const {
+    if (small()) { uint32_t n = (unsigned char)*p; return 1 + n + (n ? (unsigned char)p[n] : 0); }
+    uint32_t n, e = 0; memcpy(&n, p + 1, 4); if (n) memcpy(&e, p + 5 + 4 * (n - 1), 4); return 5 + 4 * (size_t)n + e;
+  }
   std::string_view whole() const { return std::string_view(p, bytes()); }
 };
 inline int cmp_rows(row_at a, row_at b) {
@@ -270,12 +296,18 @@ inline int cmp_rows(row_at a, row_at b) {
   for (size_t c = 0; c < n; ++c) { int k = a.key(c).compare(b.key(c)); if (k) return k; }
   return 0;
 }
-// A row's stored bytes, from its keys (trailing nulls already dropped).
+// A row's stored bytes, from its keys (trailing nulls already dropped). One row has one form, so equal rows have equal bytes.
 inline std::string row_bytes(const std::vector<std::string> &e) {
-  size_t n = e.size(), s = 4 + 4 * n; for (const auto &k : e) s += k.size();
-  std::string b((s + 3) & ~size_t(3), '\0'); uint32_t w = (uint32_t)n; memcpy(&b[0], &w, 4);
-  uint32_t end = 0; char *k = &b[4 + 4 * n];
-  for (size_t c = 0; c < n; ++c) { memcpy(k + end, e[c].data(), e[c].size()); end += (uint32_t)e[c].size(); memcpy(&b[4 + 4 * c], &end, 4); }
+  size_t n = e.size(), s = 0; for (const auto &k : e) s += k.size();
+  std::string b;
+  if (n < 128 && s < 256) {
+    b.push_back((char)n); size_t end = 0; for (const auto &k : e) { end += k.size(); b.push_back((char)(unsigned char)end); }
+  } else {
+    if (n > 0xffffffffu || s > 0xffffffffu) throw std::length_error("ctree: a row over 4 GB");
+    b.push_back((char)0x80); uint32_t w = (uint32_t)n; b.append((const char *)&w, 4);
+    uint32_t end = 0; for (const auto &k : e) { end += (uint32_t)k.size(); b.append((const char *)&end, 4); }
+  }
+  for (const auto &k : e) b += k;
   return b;
 }
 
@@ -299,7 +331,7 @@ public:
 
 // The table's state record (the allocator's root in a file).
 struct state {
-  char magic[8];                      // "CTREE002"
+  char magic[8];                      // "CTREE003"
   char *run; uint64_t run_bytes;      // the sorted run (see run below)
   uint64_t *dead; uint64_t ndead;     // one bit per row of the run: erased since the last merge
   char *buf; uint64_t buf_cap, buf_used, buf_live; // the insert buffer: records of u32 live, then a row
@@ -307,7 +339,7 @@ struct state {
 } // namespace detail
 
 // The sorted run, read in place. Layout (sections 8-byte aligned):
-//   "CTREE001", u64 nrows, u64 ncols, u64 bytes, u64 rowoff_at, u64 col_at[ncols], u64 col_n[ncols]
+//   "CTREE004", u64 nrows, u64 ncols, u64 bytes, u64 rowoff_at, u64 col_at[ncols], u64 col_n[ncols]
 //   rowoff: u64[nrows+1], where each row starts; then the rows (detail::row_at)
 //   col c >= 1: u32 row numbers of the rows whose column c is not null, by (key, row number). Column 0 needs none: it is the run's order.
 class run {
@@ -316,7 +348,7 @@ class run {
 public:
   void bind(const char *base) {
     base_ = base; n_ = ncols_ = 0; idx_.clear(); idxn_.clear(); if (!base) return;
-    if (memcmp(base, "CTREE001", 8)) throw std::runtime_error("ctree: the run is damaged");
+    if (memcmp(base, "CTREE004", 8)) throw std::runtime_error("ctree: the run is damaged");
     const uint64_t *h = (const uint64_t *)base; n_ = h[1]; ncols_ = h[2]; rowoff_ = (const uint64_t *)(base + h[4]);
     idx_.assign(ncols_, nullptr); idxn_.assign(ncols_, 0);
     for (uint64_t c = 0; c < ncols_; ++c) { idx_[c] = (const uint32_t *)(base + h[5 + c]); idxn_[c] = h[5 + ncols_ + c]; }
@@ -343,7 +375,7 @@ public:
   static void write(char *b, const std::vector<detail::row_at> &rows, uint64_t bytes, const std::vector<uint64_t> &off, uint64_t rowoff_at, uint64_t nc) {
     uint64_t n = rows.size(); auto al = [](uint64_t x) { return (x + 7) & ~uint64_t(7); };
     memset(b, 0, al(8 + 8 * 4 + 16 * nc));
-    memcpy(b, "CTREE001", 8); uint64_t *h = (uint64_t *)b; h[1] = n; h[2] = nc; h[3] = bytes; h[4] = rowoff_at;
+    memcpy(b, "CTREE004", 8); uint64_t *h = (uint64_t *)b; h[1] = n; h[2] = nc; h[3] = bytes; h[4] = rowoff_at;
     memcpy(b + rowoff_at, off.data(), 8 * (n + 1));
     for (uint64_t i = 0; i < n; ++i) memcpy(b + off[i], rows[i].p, rows[i].bytes());
     uint64_t at = al(off[n]);
@@ -375,10 +407,17 @@ public:
     std::string_view text(size_t c) const { auto k = key(c); return k.size() && (unsigned char)k[0] == TAG_TEXT ? k.substr(1) : std::string_view(); }
     // Column c as an integer, without making a value: the number if it is a whole number within int64, otherwise dflt.
     int64_t integer(size_t c, int64_t dflt = 0) const {
-      auto k = key(c); if (k.size() != 17 || (unsigned char)k[0] != TAG_NUM) return dflt;
-      double d = detail::unflip_double(detail::get64(k.data() + 1)); int64_t rem = (int64_t)(detail::get64(k.data() + 9) ^ (uint64_t(1) << 63));
+      auto k = key(c);
+      if (k.size() >= 2 && k.size() <= 9 && (unsigned char)k[0] == TAG_NUM) {
+        // D without a call to memcpy: the 8 bytes that end where the key ends, shifted up. Those bytes are inside the stored row or
+        // the block before it (a run starts with its header, a buffer record with its 4-byte live flag and the row header), so the
+        // read never leaves the block.
+        uint64_t x = detail::get64(k.data() + k.size() - 8) << (8 * (9 - k.size()));
+        double d = detail::unflip_double(x); return detail::int_valued(d) ? (int64_t)d : dflt;
+      }
+      double d; unsigned rem; if (!detail::num_parts(k, d, rem)) return dflt;
       if (rem) return (int64_t)((__int128)d + rem);
-      return d >= -9223372036854775808.0 && d < 9223372036854775808.0 && d == (double)(int64_t)d ? (int64_t)d : dflt;
+      return detail::int_valued(d) ? (int64_t)d : dflt;
     }
   };
 
@@ -462,6 +501,12 @@ public:
     if (p.full) { for (uint64_t i = 0; i < run_.size(); ++i) if (!one(i)) return k; }
     else if (p.parts.size() == 1) {
       const part &s = p.parts[0]; const uint32_t *l = s.col ? run_.index(s.col) : nullptr;
+      if (p.exact && !s.col && !st_->ndead) { // the common case, one stretch of the run that is the answer: a tight loop
+        if (s.b < s.e) { // rows of the run lie back to back, so the next row starts where this one ends
+          rr.r_ = run_.row(s.b);
+          for (uint64_t j = s.b; j < s.e; ++j) { if (!give()) return k; rr.r_.p += rr.r_.bytes(); }
+        }
+      } else
       for (uint64_t j = s.b; j < s.e; ++j) if (!one(l ? l[j] : j)) return k;
     } else if (!p.parts.empty()) {
       std::vector<uint32_t> ids;
@@ -502,9 +547,9 @@ private:
     if (!st_) {
       if (ro_) throw std::runtime_error("ctree: an empty file cannot be opened read-only");
       st_ = ar_->mapped() ? (detail::state *)ar_->alloc(sizeof(detail::state)) : new detail::state;
-      memset((void *)st_, 0, sizeof(detail::state)); memcpy(st_->magic, "CTREE002", 8);
+      memset((void *)st_, 0, sizeof(detail::state)); memcpy(st_->magic, "CTREE003", 8);
       ar_->set_root(st_);
-    } else if (memcmp(st_->magic, "CTREE002", 8)) throw std::runtime_error("ctree: the file holds something else");
+    } else if (memcmp(st_->magic, "CTREE003", 8)) throw std::runtime_error("ctree: the file holds something else");
     run_.bind(st_->run);
     for_records([&](uint64_t at, detail::row_at r) { bufpos_.emplace(std::string(r.whole()), at); });
   }
