@@ -24,17 +24,30 @@
 //      union of an OR's ranges, using exact counts from the binary searches. When that way in is the whole query, the rows it gives
 //      need no test at all; otherwise each candidate row is tested once with the whole query.
 //   4. Values are stored as order-preserving byte keys, so every comparison is a memcmp.
-//   5. Inserts go to a small unsorted buffer that searches scan; when it grows past max(4096, rows/16) it is merged into the sorted run
-//      and the column lists are rebuilt (amortized O(log n) per insert). Erasing a row of the run marks it deleted until the next merge.
+//   5. Changes are appended to a change buffer (an insert or an erase record) that searches read too; when it passes max(4096, rows/16)
+//      records it is merged into a new sorted run with new column lists (amortized O(log n) per change).
 //   6. A table can live in a file, through questrel::shared_memory_allocator: all its blocks are allocated in the file, which is
-//      mapped at the same address every time, so opening a table is one mmap per block, with nothing read, parsed or rebuilt, and
-//      every change is made in the file as it happens.
+//      mapped at the same address every time, so opening a table is one mmap per block, with nothing read, parsed or rebuilt.
 //
-// Threads: any number of concurrent searches, or one writer alone (as with a std::container). One process opens a file for writing
-// at a time; the allocator's lock covers allocation only. A crash during a merge can leave the file inconsistent (as with dtree).
+// Transactions (19 Dec 2026, Chris: "survive both types of crashes", readers in other processes, "implement it on the ctree branch")
+//   begin() opens a write transaction: changes go into it, the handle's searches see them, and commit() makes them the table's state
+//   at once, or rollback() drops them. A change made outside a transaction is a transaction of its own. Nothing a commit points to is
+//   ever changed: the run is written whole, the buffer only appended to, and a commit is one of two checksummed commit records, written
+//   alternately after the data has reached the disk (durability::full: fdatasync before and after it). A crash of the process, or a
+//   power loss, leaves the last commit whose record is whole, and the next write transaction rebuilds the allocator's free lists from
+//   it, so blocks a crashed transaction had taken come back. One write transaction at a time per file (the allocator's file lock).
+//   Readers, in any number of processes, read the newest commit or a snapshot() fixed at one commit, without locks: a block a newer
+//   commit no longer uses is freed only when no reader's slot (PATH-readers, one per handle, held by a lock the kernel drops when a
+//   process dies) shows an older commit.
+// Threads: any number of concurrent searches on one handle, or one writer alone (as with a std::container).
 #pragma once
 #include <algorithm>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <mutex>
+#include <set>
+#include <type_traits>
 #include <cmath>
 #include <cstring>
 #include <fcntl.h>
@@ -264,9 +277,9 @@ inline expr simplify(expr e) {
 
 // ---------------------------------------------------------------- storage
 // A ctree lives in memory, or in a file mapped through questrel::shared_memory_allocator (the allocator dtree uses for its mapped
-// file). In a file, every block of the table is allocated by that allocator: the sorted run, the deleted-row bitmap, the insert
-// buffer, and the small state record that points to them, kept as the allocator's root. The allocator maps the file at the same
-// address in every process, so opening a table is mapping the file and nothing else, and every change is made in the file itself.
+// file). In a file, every block of the table is allocated by that allocator: the sorted run, the change buffer, the list of blocks
+// kept for older readers, and the meta block with the two commit records, kept as the allocator's root. The allocator maps the file
+// at the same address in every process, so opening a table is mapping the file and nothing else.
 namespace detail {
 // One row as stored, in the run and in the insert buffer alike, packed with no padding. Short form, when n < 128 and the keys
 // total under 256 bytes: u8 n, u8 end[n] (the ends of the n keys, from the start of the keys), the keys; a posting row (a word and
@@ -311,13 +324,51 @@ inline std::string row_bytes(const std::vector<std::string> &e) {
   return b;
 }
 
-// Where the blocks come from: the heap, or the mapped file.
+// A test hook: called after every flush of a table file to disk (fdatasync), with the file's path. ctcrash uses it to keep an image of
+// what a power loss at that moment would leave.
+inline std::function<void(const std::string &)> sync_hook;
+
+// One block, as asked of the allocator.
+struct blk { char *p = nullptr; uint64_t bytes = 0; };
+
+// A committed state. Nothing it points to is changed once it is committed: the run is written whole and never touched again, the
+// change buffer is only appended to past buf_used, and the list of blocks waiting to be freed is written whole. So a commit is two
+// records in the file's meta block, written alternately (seq goes to slot[seq % 2]), and the table is the newer one whose checksum
+// holds: a record torn by a crash fails its checksum, and the other one, with everything it points to, is still intact.
+struct commit_rec {
+  uint64_t seq, epoch;                    // commit number (from 1); epoch: changes whenever the run is replaced
+  char *run; uint64_t run_bytes;          // the sorted run, or null
+  char *buf; uint64_t buf_cap, buf_used, buf_recs; // the change buffer: records of u32 kind (1 insert, 2 erase), then the row
+  char *pend; uint64_t pend_bytes, pend_n; // blocks this state no longer uses, kept while an older reader may need them
+  uint64_t check;
+};
+struct pend_ent { char *p; uint64_t bytes, retired; }; // retired: the first commit that does not use the block
+struct meta {
+  char magic[8];                          // "CTREE005"
+  uint64_t bytes;
+  commit_rec slot[2];
+};
+inline uint64_t checksum(const commit_rec &c) {
+  uint64_t w[offsetof(commit_rec, check) / 8]; memcpy(w, &c, sizeof w);
+  uint64_t h = 0x63747265652d3035ULL;
+  for (uint64_t x : w) { h ^= x; h *= 0x9e3779b97f4a7c15ULL; h ^= h >> 29; }
+  return h | 1; // never 0, so a zeroed record is never valid
+}
+
+// Where the blocks come from: the heap, or a file mapped through questrel::shared_memory_allocator.
 class arena {
   std::unique_ptr<questrel::shared_memory_allocator<char>> a_;
+  std::string path_; bool ro_ = false; int fd_ = -1;
+  std::vector<char *> known_; // regions known to be mapped in this process
 public:
   arena() = default;
-  arena(const std::string &path, bool read_only) : a_(new questrel::shared_memory_allocator<char>(path.c_str(), read_only)) {}
-  ~arena() { if (a_) a_->close(); }
+  arena(const std::string &path, bool ro) : a_(new questrel::shared_memory_allocator<char>(path.c_str(), ro)), path_(path), ro_(ro) {
+    // A second descriptor, for fdatasync and for mapping regions other processes add. It stays open while the table is: closing any
+    // descriptor of the file would drop the allocator's lock (a POSIX record lock belongs to the process and the file).
+    fd_ = ::open(path.c_str(), ro ? O_RDONLY : O_RDWR);
+    if (fd_ < 0) throw std::runtime_error("ctree: cannot open " + path);
+  }
+  ~arena() { if (a_) a_->close(); if (fd_ >= 0) ::close(fd_); }
   arena(const arena &) = delete; arena &operator=(const arena &) = delete;
   bool mapped() const { return (bool)a_; }
   char *alloc(size_t n) { // not zeroed: a block the allocator reuses keeps its old bytes
@@ -327,14 +378,105 @@ public:
   void free(char *p, size_t n) { if (!p) return; if (a_) a_->deallocate(p, n); else ::operator delete(p, std::align_val_t(64)); }
   void *root() const { return a_ ? (void *)a_->get_root() : nullptr; }
   void set_root(void *p) { if (a_) a_->set_root((char *)p); }
+  void hold() { if (a_) a_->hold(); }       // the allocator's write lock on the whole file: one writer at a time
+  void release() { if (a_) a_->release(); }
+  void flush() {
+    if (!a_ || ro_) return;
+    if (fdatasync(fd_)) throw std::runtime_error("ctree: fdatasync failed");
+    if (sync_hook) sync_hook(path_);
+  }
+  // Map the regions another process has added to the file since this one opened it, so that a newer commit can be read. extend: a
+  // region the file is too short for (its growth was lost in a crash; nothing committed is in it) is given its bytes, so that the
+  // free-list rebuild can write in it.
+  void sync(bool extend) {
+    if (!a_) return;
+    auto *h = a_->get_header(); struct stat st; if (fstat(fd_, &st)) throw std::runtime_error("ctree: fstat failed");
+    static const long page = sysconf(_SC_PAGE_SIZE);
+    for (int i = 12; i < 64; ++i) {
+      char *b = (char *)h->__free_list[i].__base; if (!b) continue;
+      uint64_t sz = uint64_t(1) << i; off_t off = h->__file_offset[i];
+      if (!off) throw std::runtime_error("ctree: the file has the allocator's old header");
+      if (extend && !ro_ && (uint64_t)st.st_size < (uint64_t)off + sz) {
+        if (ftruncate(fd_, off + sz)) throw std::runtime_error("ctree: ftruncate failed");
+        st.st_size = off + sz;
+      }
+      if (std::find(known_.begin(), known_.end(), b) != known_.end()) continue;
+      if (msync(b, page, MS_ASYNC) == 0) { known_.push_back(b); continue; } // the allocator mapped it
+      if ((uint64_t)st.st_size < (uint64_t)off + sz) continue;               // not ours to map: nothing committed is in it
+      void *v = mmap(b, sz, PROT_READ | (ro_ ? 0 : PROT_WRITE), (ro_ ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED_NOREPLACE, fd_, off);
+      if (v != b) { if (v != MAP_FAILED) munmap(v, sz); throw std::runtime_error("ctree: cannot map a region of the file at its address"); }
+      known_.push_back(b);
+    }
+  }
+  // The allocator's free lists, rebuilt from the blocks in use. After a crash its header and the links inside free blocks may be
+  // anything; ctree knows every block it uses (the meta block and what the newest commit points to), so the free lists are every
+  // region less those blocks, split in halves as the allocator itself splits. Run at the start of every write transaction, under
+  // the write lock, it also takes back blocks an interrupted transaction allocated.
+  void rebuild_free(const std::vector<blk> &live) {
+    if (!a_) return;
+    auto *h = a_->get_header();
+    std::vector<std::pair<char *, uint64_t>> L;
+    for (const auto &b : live) if (b.p) L.push_back({b.p, block_size(b.bytes)});
+    std::sort(L.begin(), L.end());
+    for (size_t i = 1; i < L.size(); ++i) if (L[i].first < L[i - 1].first + L[i - 1].second) throw std::runtime_error("ctree: blocks in use overlap");
+    for (auto &f : h->__free_list) f.__first = nullptr;
+    size_t found = 0;
+    for (int i = 12; i < 64; ++i) if (char *b = (char *)h->__free_list[i].__base) found += fill(h, b, i, L);
+    if (found != L.size()) throw std::runtime_error("ctree: a block in use is outside the file's regions");
+  }
+private:
+  static uint64_t block_size(uint64_t n) { uint64_t s = 16; while (s < n) s <<= 1; return s; } // as the allocator rounds
+  template <class H> static size_t fill(H *h, char *p, int k, const std::vector<std::pair<char *, uint64_t>> &L) {
+    uint64_t sz = uint64_t(1) << k;
+    auto it = std::lower_bound(L.begin(), L.end(), std::make_pair(p, uint64_t(0)));
+    if (it == L.end() || it->first >= p + sz) { // nothing in use here: one free block
+      using B = std::remove_pointer_t<decltype(h->__free_list[0].__first)>;
+      B *x = (B *)p; x->__next = h->__free_list[k].__first; h->__free_list[k].__first = x; return 0;
+    }
+    if (it->first == p && it->second == sz) return 1;
+    if (it->second >= sz || k <= 4) throw std::runtime_error("ctree: a block in use does not fit the allocator's layout");
+    return fill(h, p, k - 1, L) + fill(h, p + sz / 2, k - 1, L);
+  }
 };
 
-// The table's state record (the allocator's root in a file).
-struct state {
-  char magic[8];                      // "CTREE003"
-  char *run; uint64_t run_bytes;      // the sorted run (see run below)
-  uint64_t *dead; uint64_t ndead;     // one bit per row of the run: erased since the last merge
-  char *buf; uint64_t buf_cap, buf_used, buf_live; // the insert buffer: records of u32 live, then a row
+// Who is reading which commit, across processes: a small file beside the table (PATH-readers) with one slot per open handle. A
+// handle owns its slot by an open-file-description lock on the slot's byte, which the kernel drops when the process dies, so a
+// crashed reader never holds blocks back; the slot holds the oldest commit the handle is reading (0: none). A separate file, because
+// the allocator's whole-file POSIX lock would conflict with these locks.
+class readers {
+  static const int N = 256;
+  int fd_ = -1; char *map_ = nullptr; int mine_ = -1;
+  std::atomic<uint64_t> &slot(int i) const { return *(std::atomic<uint64_t> *)(map_ + 64 * i); }
+  static struct flock lk(int i, short type) { struct flock f; memset(&f, 0, sizeof f); f.l_type = type; f.l_whence = SEEK_SET; f.l_start = i; f.l_len = 1; return f; }
+public:
+  explicit readers(const std::string &path) {
+    std::string p = path + "-readers";
+    fd_ = ::open(p.c_str(), O_RDWR | O_CREAT, 0660);
+    if (fd_ < 0) throw std::runtime_error("ctree: cannot open " + p);
+    struct stat st; if (fstat(fd_, &st) || (st.st_size < 64 * N && ftruncate(fd_, 64 * N))) { ::close(fd_); throw std::runtime_error("ctree: cannot size " + p); }
+    void *v = mmap(nullptr, 64 * N, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
+    if (v == MAP_FAILED) { ::close(fd_); throw std::runtime_error("ctree: cannot map " + p); }
+    map_ = (char *)v;
+    for (int i = 0; i < N && mine_ < 0; ++i) { struct flock f = lk(i, F_WRLCK); if (fcntl(fd_, F_OFD_SETLK, &f) == 0) mine_ = i; }
+    if (mine_ < 0) { munmap(map_, 64 * N); ::close(fd_); throw std::runtime_error("ctree: more than 256 handles open on " + path); }
+    slot(mine_).store(0);
+  }
+  ~readers() { slot(mine_).store(0); munmap(map_, 64 * N); ::close(fd_); }
+  readers(const readers &) = delete; readers &operator=(const readers &) = delete;
+  void publish(uint64_t s) { slot(mine_).store(s, std::memory_order_seq_cst); }
+  // The oldest commit another handle is reading, or UINT64_MAX.
+  uint64_t oldest() const {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    uint64_t m = UINT64_MAX;
+    for (int i = 0; i < N; ++i) {
+      if (i == mine_) continue;
+      uint64_t s = slot(i).load(std::memory_order_seq_cst); if (!s || s >= m) continue;
+      struct flock f = lk(i, F_WRLCK);
+      if (fcntl(fd_, F_OFD_GETLK, &f) == 0 && f.l_type == F_UNLCK) continue; // its owner is gone
+      m = s;
+    }
+    return m;
+  }
 };
 } // namespace detail
 
@@ -360,6 +502,16 @@ public:
   std::string_view key(uint64_t r, size_t c) const { return row(r).key(c); }
   const uint32_t *index(size_t c) const { return c < ncols_ ? idx_[c] : nullptr; }
   uint64_t index_size(size_t c) const { return c < ncols_ ? idxn_[c] : 0; }
+  // The row's number, if it is in the run.
+  bool find(detail::row_at e, uint64_t &at) const {
+    uint64_t a = 0, b = n_;
+    while (a < b) {
+      uint64_t h = a + (b - a) / 2; int k = detail::cmp_rows(row(h), e);
+      if (k == 0) { at = h; return true; }
+      if (k < 0) a = h + 1; else b = h;
+    }
+    return false;
+  }
 
   // The bytes a run of these rows (sorted, no duplicates) needs, and the run written into p.
   static void layout(const std::vector<detail::row_at> &rows, uint64_t &bytes, std::vector<uint64_t> &off, uint64_t &rowoff_at, uint64_t &nc) {
@@ -389,6 +541,44 @@ public:
   }
 };
 
+namespace detail {
+// What one commit holds, as this process reads it: the run, and the change buffer applied to it (rows of the run erased since the
+// run was written, rows inserted through the buffer and still there). Built once per commit and kept up to date by applying only
+// the buffer records added since; shared with snapshots, and copied before a change if one holds it.
+struct view {
+  commit_rec c{};
+  ctree::run r;
+  std::vector<uint64_t> dead; uint64_t ndead = 0;   // per row of the run: erased
+  std::unordered_map<std::string, uint32_t> bufpos; // rows inserted through the buffer and live: bytes -> index in ins
+  std::vector<uint64_t> ins; std::vector<char> live; // the buffer's insert records in order: offset, still live
+  uint64_t applied = 0;                             // buffer bytes applied
+  bool is_dead(uint64_t i) const { return ndead && (dead[i / 64] >> (i % 64) & 1); }
+  void set_dead(uint64_t i, bool d) {
+    uint64_t m = uint64_t(1) << (i % 64); bool was = dead[i / 64] & m;
+    if (d && !was) { dead[i / 64] |= m; ++ndead; } else if (!d && was) { dead[i / 64] &= ~m; --ndead; }
+  }
+  uint64_t size() const { return r.size() - ndead + bufpos.size(); }
+  void apply(uint64_t upto) {
+    for (uint64_t at = applied; at < upto;) {
+      uint32_t kind; memcpy(&kind, c.buf + at, 4); row_at w{c.buf + at + 4}; uint64_t i;
+      if (r.find(w, i)) set_dead(i, kind != 1);
+      else if (kind == 1) { std::string b(w.whole()); if (!bufpos.count(b)) { bufpos.emplace(std::move(b), (uint32_t)ins.size()); ins.push_back(at); live.push_back(1); } }
+      else { auto it = bufpos.find(std::string(w.whole())); if (it != bufpos.end()) { live[it->second] = 0; bufpos.erase(it); } }
+      at += 4 + w.bytes();
+    }
+    applied = upto;
+  }
+  static std::shared_ptr<view> build(const commit_rec &c) {
+    auto v = std::make_shared<view>(); v->c = c; v->r.bind(c.run); v->dead.assign(v->r.size() / 64 + 1, 0); v->apply(c.buf_used); return v;
+  }
+};
+} // namespace detail
+
+// How hard a commit tries to reach the disk. full: the commit survives a power loss or an operating-system crash once commit()
+// returns (two fdatasyncs per commit). process: it survives the process being killed at any moment, but a power loss may lose the
+// last commits (never the table: it comes back as an earlier commit).
+enum class durability { full, process };
+
 // ---------------------------------------------------------------- the table
 class table {
 public:
@@ -410,7 +600,7 @@ public:
       auto k = key(c);
       if (k.size() >= 2 && k.size() <= 9 && (unsigned char)k[0] == TAG_NUM) {
         // D without a call to memcpy: the 8 bytes that end where the key ends, shifted up. Those bytes are inside the stored row or
-        // the block before it (a run starts with its header, a buffer record with its 4-byte live flag and the row header), so the
+        // the block before it (a run starts with its header, a buffer record with its 4-byte kind and the row header), so the
         // read never leaves the block.
         uint64_t x = detail::get64(k.data() + k.size() - 8) << (8 * (9 - k.size()));
         double d = detail::unflip_double(x); return detail::int_valued(d) ? (int64_t)d : dflt;
@@ -421,13 +611,55 @@ public:
     }
   };
 
+  // A write transaction: insert, erase, merge and bulk_load on the table go into it, and the table's searches see them, until
+  // commit() makes them the table's new state at once, or rollback() (or the destructor) drops them. One at a time per file: begin()
+  // waits for another process's transaction to end. Calls on a table with no open transaction are each a transaction of their own.
+  class transaction {
+    friend class table;
+    table *t_;
+    explicit transaction(table &t) : t_(&t) { t.begin_tx(); }
+  public:
+    transaction(transaction &&o) noexcept : t_(o.t_) { o.t_ = nullptr; }
+    transaction &operator=(transaction &&) = delete;
+    ~transaction() { if (t_) try { t_->rollback_tx(); } catch (...) {} }
+    void commit() { table *t = t_; t_ = nullptr; t->commit_tx(); }
+    void rollback() { table *t = t_; t_ = nullptr; t->rollback_tx(); }
+    uint64_t base() const { return t_->base_.seq; } // the commit it started from
+  };
+
+  // A read view fixed at one commit: later commits, from this process or any other, do not change what it sees, and the blocks it
+  // reads are not freed while it lives. It must not outlive its table.
+  class snapshot {
+    friend class table;
+    const table *t_; std::shared_ptr<detail::view> v_;
+    snapshot(const table *t, std::shared_ptr<detail::view> v) : t_(t), v_(std::move(v)) {}
+  public:
+    snapshot(snapshot &&o) noexcept : t_(o.t_), v_(std::move(o.v_)) { o.t_ = nullptr; }
+    snapshot &operator=(snapshot &&) = delete;
+    ~snapshot() { if (t_) { std::lock_guard<std::mutex> g(t_->mu_); t_->unpin(v_->c.seq); } }
+    uint64_t seq() const { return v_->c.seq; }
+    size_t size() const { return v_->size(); }
+    bool contains(const row &r) const { return table::contains_in(*v_, r); }
+    template <class F> size_t search(const expr &q, F &&f) const { return table::search_in(*v_, q, f); }
+    size_t count(const expr &q) const { return table::count_in(*v_, q); }
+    std::string explain(const expr &q) const { return table::explain_in(*v_, q); }
+  };
+
   // A table in memory.
-  table() : ar_(new detail::arena) { init(); }
-  // A table in a file: opened if it exists, made if not. Changes are made in the file as they happen. read_only maps the file
-  // privately, so nothing can reach it; changing such a table throws.
-  explicit table(const std::string &path, bool read_only = false) : ar_(new detail::arena(path, read_only)), ro_(read_only) { init(); }
+  table() : ar_(new detail::arena) { init(""); }
+  // A table in a file: opened if it exists, made if not. read_only maps the file privately, so nothing can reach it; changing such a
+  // table throws. Many processes may open one file, readers and writers alike (one write transaction at a time); each handle uses
+  // a slot in PATH-readers.
+  explicit table(const std::string &path, bool read_only = false, durability d = durability::full)
+    : ar_(new detail::arena(path, read_only)), ro_(read_only), dur_(d) { init(path); }
   ~table() {
-    if (!ar_->mapped() && st_) { ar_->free(st_->run, st_->run_bytes); ar_->free((char *)st_->dead, dead_bytes()); ar_->free(st_->buf, st_->buf_cap); delete st_; }
+    if (tx_) try { rollback_tx(); } catch (...) {}
+    if (!ar_->mapped() && m_) {
+      detail::commit_rec c = latest();
+      const detail::pend_ent *pe = (const detail::pend_ent *)c.pend;
+      for (uint64_t i = 0; i < c.pend_n; ++i) ar_->free(pe[i].p, pe[i].bytes);
+      ar_->free(c.run, c.run_bytes); ar_->free(c.buf, c.buf_cap); ar_->free(c.pend, c.pend_bytes); delete m_;
+    }
   }
   table(const table &) = delete; table &operator=(const table &) = delete;
 
@@ -436,201 +668,357 @@ public:
     while (!e.empty() && e.back().empty()) e.pop_back();
     return e;
   }
-  size_t size() const { return run_.size() - st_->ndead + st_->buf_live; }
   bool mapped() const { return ar_->mapped(); }
 
-  bool insert(const row &v) { return insert_keys(encode(v)); }
-  bool insert_keys(erow e) {
-    writable(); while (!e.empty() && e.back().empty()) e.pop_back();
-    std::string b = detail::row_bytes(e); uint64_t i;
-    if (find({b.data()}, i)) { if (!dead(i)) return false; st_->dead[i / 64] &= ~(uint64_t(1) << (i % 64)); --st_->ndead; return true; }
-    if (bufpos_.count(b)) return false;
-    if (st_->buf_used + 4 + b.size() > st_->buf_cap) grow_buffer(4 + b.size());
-    char *r = st_->buf + st_->buf_used; uint32_t live = 1; memcpy(r, &live, 4); memcpy(r + 4, b.data(), b.size());
-    uint64_t at = st_->buf_used; st_->buf_used += 4 + b.size(); ++st_->buf_live; bufpos_.emplace(std::move(b), at);
-    if (st_->buf_live > std::max<uint64_t>(4096, run_.size() / 16)) merge();
-    return true;
+  transaction begin() { return transaction(*this); }
+  snapshot snap() const {
+    std::lock_guard<std::mutex> g(mu_);
+    if (tx_) { pin(base_.seq); try { return snapshot(this, detail::view::build(base_)); } catch (...) { unpin(base_.seq); throw; } }
+    detail::commit_rec c = pin_latest();
+    try { refresh(c); } catch (...) { unpin(c.seq); throw; }
+    return snapshot(this, cur_);
   }
-  bool erase(const row &v) {
-    writable(); std::string b = detail::row_bytes(encode(v)); uint64_t i;
-    if (find({b.data()}, i)) { if (dead(i)) return false; st_->dead[i / 64] |= uint64_t(1) << (i % 64); ++st_->ndead; return true; }
-    auto it = bufpos_.find(b); if (it == bufpos_.end()) return false;
-    uint32_t zero = 0; memcpy(st_->buf + it->second, &zero, 4); --st_->buf_live; bufpos_.erase(it); return true;
-  }
-  bool contains(const row &v) const { std::string b = detail::row_bytes(encode(v)); uint64_t i; if (find({b.data()}, i)) return !dead(i); return bufpos_.count(b) > 0; }
+  bool in_transaction() const { return tx_; }
+  uint64_t committed() const { return latest().seq; } // the newest commit's number
+  uint64_t waiting() const { return latest().pend_n; }  // blocks the newest commit no longer uses, kept for older readers
 
-  // Fold the insert buffer and the deletions into a new sorted run.
-  void merge() {
-    writable(); if (!st_->buf_live && !st_->ndead && st_->buf_used == 0) return;
-    std::vector<detail::row_at> add; for_buffer([&](detail::row_at r) { add.push_back(r); });
+  size_t size() const { reading g(this); return g.v->size(); }
+  bool insert(const row &v) { return insert_keys(encode(v)); }
+  bool insert_keys(erow e) { return autotx([&] { return tx_insert(std::move(e)); }); }
+  bool erase(const row &v) { return autotx([&] { return tx_erase(v); }); }
+  bool contains(const row &v) const { reading g(this); return contains_in(*g.v, v); }
+  // Fold the change buffer into a new sorted run.
+  void merge() { autotx([&] { tx_merge(); return true; }); }
+  // Load many rows at once (much faster than inserting them one by one): they join the rows already there.
+  void bulk_load(const std::vector<erow> &rows) { autotx([&] { tx_bulk(rows); return true; }); }
+
+  // Every row for which q is true, handed to f(row_ref). f may return void, or bool false to stop. Returns how many were handed.
+  // Reads the newest commit (or, inside a transaction, the transaction's state).
+  template <class F> size_t search(const expr &q, F &&f) const { reading g(this); return search_in(*g.v, q, f); }
+  size_t count(const expr &q) const { reading g(this); return count_in(*g.v, q); }
+  // How a query will be answered, for tests and tuning.
+  std::string explain(const expr &q) const { reading g(this); return explain_in(*g.v, q); }
+  size_t buffered() const { reading g(this); return g.v->bufpos.size(); }
+
+private:
+  std::unique_ptr<detail::arena> ar_; bool ro_ = false; durability dur_ = durability::process;
+  std::unique_ptr<detail::readers> rd_;    // in a file: this handle's reader slot
+  detail::meta *m_ = nullptr;              // the two commit records
+  mutable std::mutex mu_;                  // guards cur_ and pins_ for searches from several threads
+  mutable std::shared_ptr<detail::view> cur_; // the newest commit seen, or the open transaction's state
+  mutable std::multiset<uint64_t> pins_;   // commits this handle is reading: searches under way and snapshots
+  bool tx_ = false, changed_ = false;
+  detail::commit_rec base_{};              // the commit the open transaction started from
+  std::vector<detail::pend_ent> pend_;     // base_'s list of blocks waiting to be freed
+  std::vector<detail::blk> txnew_, retire_; // blocks the transaction allocated; committed blocks it no longer uses
+
+  // A read: the open transaction's state, or the newest commit, pinned while the read lasts.
+  struct reading {
+    const table *t; std::shared_ptr<detail::view> v; uint64_t pinned = 0;
+    explicit reading(const table *t0) : t(t0) {
+      if (t->tx_) { v = t->cur_; return; }
+      std::lock_guard<std::mutex> g(t->mu_);
+      detail::commit_rec c = t->pin_latest(); pinned = c.seq;
+      try { t->refresh(c); } catch (...) { t->unpin(c.seq); throw; }
+      v = t->cur_;
+    }
+    ~reading() { if (pinned) { std::lock_guard<std::mutex> g(t->mu_); t->unpin(pinned); } }
+  };
+
+  void init(const std::string &path) {
+    if (!ar_->mapped()) {
+      m_ = new detail::meta; memset((void *)m_, 0, sizeof *m_); memcpy(m_->magic, "CTREE005", 8); m_->bytes = sizeof *m_;
+      detail::commit_rec c{}; c.seq = 1; c.check = detail::checksum(c); m_->slot[1] = c; return;
+    }
+    rd_.reset(new detail::readers(path));
+    m_ = (detail::meta *)ar_->root();
+    if (!m_) {
+      if (ro_) throw std::runtime_error("ctree: an empty file cannot be opened read-only");
+      ar_->hold();
+      try {
+        m_ = (detail::meta *)ar_->root();
+        if (!m_) { // a new table: the meta block reaches the disk before the root points to it
+          detail::meta *m = (detail::meta *)ar_->alloc(sizeof(detail::meta));
+          memset((void *)m, 0, sizeof *m); memcpy(m->magic, "CTREE005", 8); m->bytes = sizeof *m;
+          detail::commit_rec c{}; c.seq = 1; c.check = detail::checksum(c); m->slot[1] = c;
+          ar_->flush(); ar_->set_root(m); ar_->flush(); m_ = m;
+        }
+      } catch (...) { ar_->release(); throw; }
+      ar_->release();
+    }
+    if (memcmp(m_->magic, "CTREE005", 8)) throw std::runtime_error("ctree: the file holds something else (or an older ctree format)");
+  }
+  void writable() const { if (ro_) throw std::runtime_error("ctree: the table was opened read-only"); }
+  void flush() { if (dur_ == durability::full) ar_->flush(); }
+
+  // The newest commit whose record is whole. A record being written fails its checksum, and the other one is then the newest.
+  detail::commit_rec latest() const {
+    for (long tries = 0;; ++tries) {
+      detail::commit_rec s[2]; memcpy((void *)s, (const void *)m_->slot, sizeof s); std::atomic_thread_fence(std::memory_order_seq_cst);
+      bool ok0 = s[0].seq && s[0].check == detail::checksum(s[0]), ok1 = s[1].seq && s[1].check == detail::checksum(s[1]);
+      if (ok0 || ok1) return ok0 && (!ok1 || s[0].seq > s[1].seq) ? s[0] : s[1];
+      if (tries > 10000000) throw std::runtime_error("ctree: no whole commit record");
+    }
+  }
+  // Pins (under mu_). The slot shows the oldest commit this handle reads. A reader pins the newest commit, then checks it is still
+  // the newest: a writer frees a block only after the commit that stopped using it, and only if no slot shows an older commit, so a
+  // pin that passes the check is seen by every writer that could free what it reads.
+  void publish() const { if (rd_) rd_->publish(pins_.empty() ? 0 : *pins_.begin()); }
+  void pin(uint64_t s) const { pins_.insert(s); publish(); }
+  void unpin(uint64_t s) const { auto it = pins_.find(s); if (it != pins_.end()) pins_.erase(it); publish(); }
+  detail::commit_rec pin_latest() const {
+    for (;;) {
+      detail::commit_rec c = latest(); pin(c.seq); std::atomic_thread_fence(std::memory_order_seq_cst);
+      if (latest().seq == c.seq) return c;
+      unpin(c.seq);
+    }
+  }
+  // cur_ brought to commit c: the buffer records added since applied, or built anew when the run has changed.
+  void refresh(const detail::commit_rec &c) const {
+    if (cur_ && cur_->c.seq == c.seq) return;
+    ar_->sync(false);
+    if (cur_ && cur_->c.epoch == c.epoch && c.buf_used >= cur_->applied) {
+      if (cur_.use_count() > 1) cur_ = std::make_shared<detail::view>(*cur_);
+      cur_->c = c; cur_->apply(c.buf_used);
+    } else cur_ = detail::view::build(c);
+  }
+
+  // ---- write transactions
+  template <class G> bool autotx(G &&g) {
+    writable();
+    if (tx_) return g();
+    begin_tx();
+    bool r;
+    try { r = g(); } catch (...) { try { rollback_tx(); } catch (...) {} throw; }
+    commit_tx(); return r;
+  }
+  void begin_tx() {
+    writable(); if (tx_) throw std::logic_error("ctree: a transaction is already open on this table");
+    ar_->hold();
+    try {
+      ar_->sync(true);
+      base_ = latest();
+      const detail::pend_ent *pe = (const detail::pend_ent *)base_.pend;
+      if (ar_->mapped()) {
+        std::vector<detail::blk> live = {{(char *)m_, sizeof(detail::meta)}, {base_.run, base_.run_bytes}, {base_.buf, base_.buf_cap}, {base_.pend, base_.pend_bytes}};
+        for (uint64_t i = 0; i < base_.pend_n; ++i) live.push_back({pe[i].p, pe[i].bytes});
+        ar_->rebuild_free(live);
+      }
+      { std::lock_guard<std::mutex> g(mu_); refresh(base_); if (cur_.use_count() > 1) cur_ = std::make_shared<detail::view>(*cur_); }
+      pend_.assign(pe, pe + base_.pend_n); txnew_.clear(); retire_.clear(); changed_ = false; tx_ = true;
+    } catch (...) { ar_->release(); throw; }
+  }
+  void commit_tx() {
+    if (!tx_) throw std::logic_error("ctree: no transaction is open");
+    if (!changed_) { tx_ = false; pend_.clear(); retire_.clear(); ar_->release(); return; } // nothing to commit
+    detail::commit_rec w = cur_->c; w.seq = base_.seq + 1; bool written = false;
+    std::vector<detail::pend_ent> gone;
+    try {
+      // Blocks of earlier commits that no reader needs any more leave the list, and are freed once this commit is in place. The
+      // committed blocks this transaction stopped using join it. Only the writer reads the list, so the old list is freed at once.
+      uint64_t oldest = base_.seq;
+      { std::lock_guard<std::mutex> g(mu_); if (!pins_.empty()) oldest = std::min(oldest, *pins_.begin()); }
+      if (rd_) oldest = std::min(oldest, rd_->oldest());
+      std::vector<detail::pend_ent> keep;
+      for (const auto &e : pend_) (e.retired <= oldest ? gone : keep).push_back(e);
+      for (const auto &b : retire_) keep.push_back({b.p, b.bytes, w.seq});
+      if (!gone.empty() || !retire_.empty()) {
+        if (base_.pend) gone.push_back({base_.pend, base_.pend_bytes, 0});
+        w.pend = nullptr; w.pend_bytes = 0; w.pend_n = keep.size();
+        if (!keep.empty()) { w.pend_bytes = keep.size() * sizeof(detail::pend_ent); w.pend = tx_alloc(w.pend_bytes); memcpy(w.pend, keep.data(), w.pend_bytes); }
+      }
+      flush();                 // the new blocks, the buffer's new records and the allocator's header reach the disk first,
+      w.check = detail::checksum(w);
+      memcpy((void *)&m_->slot[w.seq % 2], &w, sizeof w); written = true;
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      flush();                 // then the commit record
+    } catch (...) {
+      if (!written) { try { rollback_tx(); } catch (...) {} throw; }
+      finish_commit(w, {}); throw;   // visible already; its frees are left to the next transaction's rebuild
+    }
+    finish_commit(w, gone);
+  }
+  void finish_commit(const detail::commit_rec &w, const std::vector<detail::pend_ent> &gone) {
+    base_ = w; cur_->c = w; cur_->applied = w.buf_used;
+    tx_ = false; txnew_.clear(); retire_.clear(); pend_.clear();
+    for (const auto &g : gone) ar_->free(g.p, g.bytes);
+    ar_->release();
+  }
+  void rollback_tx() {
+    if (!tx_) return;
+    tx_ = false;
+    try {
+      for (const auto &b : txnew_) ar_->free(b.p, b.bytes);
+      txnew_.clear(); retire_.clear(); pend_.clear();
+      std::lock_guard<std::mutex> g(mu_); cur_ = detail::view::build(base_);
+    } catch (...) { cur_.reset(); ar_->release(); throw; }
+    ar_->release();
+  }
+  char *tx_alloc(uint64_t n) { char *p = ar_->alloc(n); txnew_.push_back({p, n}); return p; }
+  // A block the transaction no longer needs: freed now if the transaction made it, otherwise kept until no reader needs it.
+  void tx_drop(char *p, uint64_t n) {
+    if (!p) return;
+    for (size_t i = 0; i < txnew_.size(); ++i) if (txnew_[i].p == p) { ar_->free(p, n); txnew_.erase(txnew_.begin() + i); return; }
+    retire_.push_back({p, n});
+  }
+  void tx_append(uint32_t kind, const std::string &b) {
+    detail::commit_rec &w = cur_->c; uint64_t need = 4 + b.size();
+    if (w.buf_used + need > w.buf_cap) {
+      uint64_t cap = std::max<uint64_t>({uint64_t(1) << 16, 2 * w.buf_cap, w.buf_used + need});
+      char *nb = tx_alloc(cap); if (w.buf_used) memcpy(nb, w.buf, w.buf_used);
+      tx_drop(w.buf, w.buf_cap); w.buf = nb; w.buf_cap = cap;
+    }
+    changed_ = true;
+    memcpy(w.buf + w.buf_used, &kind, 4); memcpy(w.buf + w.buf_used + 4, b.data(), b.size());
+    w.buf_used += need; ++w.buf_recs;
+  }
+  bool tx_insert(erow e) {
+    while (!e.empty() && e.back().empty()) e.pop_back();
+    std::string b = detail::row_bytes(e); detail::view &v = *cur_; uint64_t i;
+    if (v.r.find({b.data()}, i)) { if (!v.is_dead(i)) return false; tx_append(1, b); v.set_dead(i, false); }
+    else {
+      if (v.bufpos.count(b)) return false;
+      uint64_t at = v.c.buf_used; tx_append(1, b);
+      v.bufpos.emplace(b, (uint32_t)v.ins.size()); v.ins.push_back(at); v.live.push_back(1);
+    }
+    v.applied = v.c.buf_used; maybe_merge(); return true;
+  }
+  bool tx_erase(const row &r) {
+    std::string b = detail::row_bytes(encode(r)); detail::view &v = *cur_; uint64_t i;
+    if (v.r.find({b.data()}, i)) { if (v.is_dead(i)) return false; tx_append(2, b); v.set_dead(i, true); }
+    else { auto it = v.bufpos.find(b); if (it == v.bufpos.end()) return false; tx_append(2, b); v.live[it->second] = 0; v.bufpos.erase(it); }
+    v.applied = v.c.buf_used; maybe_merge(); return true;
+  }
+  void maybe_merge() { if (cur_->c.buf_recs > std::max<uint64_t>(4096, cur_->r.size() / 16)) tx_merge(); }
+  void tx_merge() {
+    detail::view &v = *cur_; if (!v.c.buf_recs && !v.ndead) return;
+    std::vector<detail::row_at> add;
+    for (size_t j = 0; j < v.ins.size(); ++j) if (v.live[j]) add.push_back({v.c.buf + v.ins[j] + 4});
     std::sort(add.begin(), add.end(), [](detail::row_at a, detail::row_at b) { return detail::cmp_rows(a, b) < 0; });
-    std::vector<detail::row_at> all; all.reserve(size()); size_t b = 0;
-    for (uint64_t i = 0; i < run_.size(); ++i) {
-      if (dead(i)) continue;
-      detail::row_at e = run_.row(i);
+    std::vector<detail::row_at> all; all.reserve(v.size()); size_t b = 0;
+    for (uint64_t i = 0; i < v.r.size(); ++i) {
+      if (v.is_dead(i)) continue;
+      detail::row_at e = v.r.row(i);
       while (b < add.size() && detail::cmp_rows(add[b], e) < 0) all.push_back(add[b++]);
       all.push_back(e);
     }
     while (b < add.size()) all.push_back(add[b++]);
-    rebuild(all);
+    tx_install(all);
   }
-  // Load many rows at once (much faster than inserting them one by one): they join the rows already there.
-  void bulk_load(const std::vector<erow> &rows) {
-    writable();
+  void tx_bulk(const std::vector<erow> &rows) {
     std::vector<std::string> bytes; bytes.reserve(rows.size());
     for (auto e : rows) { while (!e.empty() && e.back().empty()) e.pop_back(); bytes.push_back(detail::row_bytes(e)); }
-    std::vector<detail::row_at> all; all.reserve(bytes.size() + size());
+    detail::view &v = *cur_;
+    std::vector<detail::row_at> all; all.reserve(bytes.size() + v.size());
     for (const auto &s : bytes) all.push_back({s.data()});
-    for (uint64_t i = 0; i < run_.size(); ++i) if (!dead(i)) all.push_back(run_.row(i));
-    for_buffer([&](detail::row_at r) { all.push_back(r); });
+    for (uint64_t i = 0; i < v.r.size(); ++i) if (!v.is_dead(i)) all.push_back(v.r.row(i));
+    for (size_t j = 0; j < v.ins.size(); ++j) if (v.live[j]) all.push_back({v.c.buf + v.ins[j] + 4});
     std::sort(all.begin(), all.end(), [](detail::row_at a, detail::row_at b) { return detail::cmp_rows(a, b) < 0; });
     all.erase(std::unique(all.begin(), all.end(), [](detail::row_at a, detail::row_at b) { return detail::cmp_rows(a, b) == 0; }), all.end());
-    rebuild(all);
+    tx_install(all);
+  }
+  // A new run of these rows (sorted, no duplicates; they may point into the old run and buffer) and an empty buffer.
+  void tx_install(const std::vector<detail::row_at> &rows) {
+    uint64_t bytes, rowoff_at, nc; std::vector<uint64_t> off; run::layout(rows, bytes, off, rowoff_at, nc);
+    char *b = tx_alloc(bytes); run::write(b, rows, bytes, off, rowoff_at, nc); changed_ = true;
+    detail::commit_rec c = cur_->c;
+    tx_drop(c.run, c.run_bytes); tx_drop(c.buf, c.buf_cap); // the rows are copied: the old blocks can go
+    c.run = b; c.run_bytes = bytes; c.buf = nullptr; c.buf_cap = c.buf_used = c.buf_recs = 0; ++c.epoch;
+    cur_ = detail::view::build(c);
   }
 
-  // Every row for which q is true, handed to f(row_ref). f may return void, or bool false to stop. Returns how many were handed.
-  template <class F> size_t search(const expr &q, F &&f) const {
+  // ---- reading one view
+  static bool contains_in(const detail::view &v, const row &r) {
+    std::string b = detail::row_bytes(encode(r)); uint64_t i;
+    if (v.r.find({b.data()}, i)) return !v.is_dead(i);
+    return v.bufpos.count(b) > 0;
+  }
+  template <class F> static size_t search_in(const detail::view &v, const expr &q, F &&f) {
+    const run &R = v.r;
     expr n = detail::simplify(detail::normalize(q, false));
     size_t k = 0; row_ref rr;
     auto give = [&]() -> bool {
       ++k;
       if constexpr (std::is_same_v<decltype(f(rr)), bool>) return f(rr); else { f(rr); return true; }
     };
-    plan p = make_plan(n);
-    auto one = [&](uint64_t i) -> bool { if (dead(i) || !(p.exact || test(n, run_.row(i)))) return true; rr.r_ = run_.row(i); return give(); };
-    if (p.full) { for (uint64_t i = 0; i < run_.size(); ++i) if (!one(i)) return k; }
+    plan p = make_plan(R, n);
+    auto one = [&](uint64_t i) -> bool { if (v.is_dead(i) || !(p.exact || test(n, R.row(i)))) return true; rr.r_ = R.row(i); return give(); };
+    if (p.full) { for (uint64_t i = 0; i < R.size(); ++i) if (!one(i)) return k; }
     else if (p.parts.size() == 1) {
-      const part &s = p.parts[0]; const uint32_t *l = s.col ? run_.index(s.col) : nullptr;
-      if (p.exact && !s.col && !st_->ndead) { // the common case, one stretch of the run that is the answer: a tight loop
+      const part &s = p.parts[0]; const uint32_t *l = s.col ? R.index(s.col) : nullptr;
+      if (p.exact && !s.col && !v.ndead) { // the common case, one stretch of the run that is the answer: a tight loop
         if (s.b < s.e) { // rows of the run lie back to back, so the next row starts where this one ends
-          rr.r_ = run_.row(s.b);
+          rr.r_ = R.row(s.b);
           for (uint64_t j = s.b; j < s.e; ++j) { if (!give()) return k; rr.r_.p += rr.r_.bytes(); }
         }
       } else
       for (uint64_t j = s.b; j < s.e; ++j) if (!one(l ? l[j] : j)) return k;
     } else if (!p.parts.empty()) {
       std::vector<uint32_t> ids;
-      for (const auto &s : p.parts) for (uint64_t j = s.b; j < s.e; ++j) ids.push_back(s.col ? run_.index(s.col)[j] : (uint32_t)j);
+      for (const auto &s : p.parts) for (uint64_t j = s.b; j < s.e; ++j) ids.push_back(s.col ? R.index(s.col)[j] : (uint32_t)j);
       std::sort(ids.begin(), ids.end()); ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
       for (uint32_t i : ids) if (!one(i)) return k;
     }
-    bool go = true;
-    for_buffer([&](detail::row_at r) { if (go && test(n, r)) { rr.r_ = r; go = give(); } });
+    for (size_t j = 0; j < v.ins.size(); ++j)
+      if (v.live[j]) { detail::row_at r{v.c.buf + v.ins[j] + 4}; if (test(n, r)) { rr.r_ = r; if (!give()) return k; } }
     return k;
   }
-  size_t count(const expr &q) const {
-    if (!st_->ndead && !st_->buf_live) { // one stretch that is the whole answer is counted without reading it
-      expr n = detail::simplify(detail::normalize(q, false)); plan p = make_plan(n);
-      if (p.exact && p.full) return run_.size();
+  static size_t count_in(const detail::view &v, const expr &q) {
+    if (!v.ndead && v.bufpos.empty()) { // one stretch that is the whole answer is counted without reading it
+      expr n = detail::simplify(detail::normalize(q, false)); plan p = make_plan(v.r, n);
+      if (p.exact && p.full) return v.r.size();
       if (p.exact && p.parts.size() == 1) return p.parts[0].e - p.parts[0].b;
     }
-    return search(q, [](const row_ref &) {});
+    return search_in(v, q, [](const row_ref &) {});
   }
-  // How a query will be answered, for tests and tuning.
-  std::string explain(const expr &q) const {
-    expr n = detail::simplify(detail::normalize(q, false)); plan p = make_plan(n);
+  static std::string explain_in(const detail::view &v, const expr &q) {
+    expr n = detail::simplify(detail::normalize(q, false)); plan p = make_plan(v.r, n);
     std::string s = p.full ? "full scan" : std::to_string(p.parts.size()) + " stretch(es):";
     for (const auto &x : p.parts) s += " " + std::string(x.col ? "col " + std::to_string(x.col) : "rows") + "[" + std::to_string(x.b) + "," + std::to_string(x.e) + ")";
     return s + (p.exact ? ", exact" : ", rows tested");
   }
-  const run &sorted_run() const { return run_; }
-  size_t buffered() const { return st_->buf_live; }
-
-private:
-  std::unique_ptr<detail::arena> ar_; bool ro_ = false;
-  detail::state *st_ = nullptr;
-  run run_;
-  std::unordered_map<std::string, uint64_t> bufpos_; // live buffered rows: their bytes -> record offset (rebuilt when a file is opened)
-
-  void init() {
-    st_ = (detail::state *)ar_->root();
-    if (!st_) {
-      if (ro_) throw std::runtime_error("ctree: an empty file cannot be opened read-only");
-      st_ = ar_->mapped() ? (detail::state *)ar_->alloc(sizeof(detail::state)) : new detail::state;
-      memset((void *)st_, 0, sizeof(detail::state)); memcpy(st_->magic, "CTREE003", 8);
-      ar_->set_root(st_);
-    } else if (memcmp(st_->magic, "CTREE003", 8)) throw std::runtime_error("ctree: the file holds something else");
-    run_.bind(st_->run);
-    for_records([&](uint64_t at, detail::row_at r) { bufpos_.emplace(std::string(r.whole()), at); });
-  }
-  void writable() const { if (ro_) throw std::runtime_error("ctree: the table was opened read-only"); }
-  uint64_t dead_bytes() const { return 8 * ((run_.size() + 63) / 64 + 1); }
-  bool dead(uint64_t i) const { return st_->ndead && (st_->dead[i / 64] >> (i % 64) & 1); }
-  template <class F> void for_records(F &&f) const {
-    for (uint64_t at = 0; at < st_->buf_used;) {
-      uint32_t live; memcpy(&live, st_->buf + at, 4); detail::row_at r{st_->buf + at + 4};
-      if (live) f(at, r);
-      at += 4 + r.bytes();
-    }
-  }
-  template <class F> void for_buffer(F &&f) const { if (st_->buf_live) for_records([&](uint64_t, detail::row_at r) { f(r); }); }
-  void grow_buffer(uint64_t need) {
-    uint64_t cap = std::max<uint64_t>({uint64_t(1) << 16, 2 * st_->buf_cap, st_->buf_used + need});
-    char *b = ar_->alloc(cap); if (st_->buf_used) memcpy(b, st_->buf, st_->buf_used);
-    char *old = st_->buf; uint64_t oldcap = st_->buf_cap;
-    st_->buf = b; st_->buf_cap = cap; ar_->free(old, oldcap);
-  }
-  // Replace the run with these rows (sorted, no duplicates; they may point into the old run and the buffer), and empty the buffer.
-  void rebuild(const std::vector<detail::row_at> &rows) {
-    uint64_t bytes, rowoff_at, nc; std::vector<uint64_t> off; run::layout(rows, bytes, off, rowoff_at, nc);
-    char *b = ar_->alloc(bytes); run::write(b, rows, bytes, off, rowoff_at, nc);
-    char *old = st_->run; uint64_t oldbytes = st_->run_bytes; char *olddead = (char *)st_->dead; uint64_t olddb = dead_bytes();
-    st_->run = b; st_->run_bytes = bytes; run_.bind(b);
-    uint64_t db = dead_bytes(); st_->dead = (uint64_t *)ar_->alloc(db); memset(st_->dead, 0, db); st_->ndead = 0;
-    st_->buf_used = 0; st_->buf_live = 0; bufpos_.clear();
-    ar_->free(old, oldbytes); ar_->free(olddead, olddb);
-  }
-  int cmp_prefix(uint64_t i, const std::vector<std::string_view> &e) const {
-    detail::row_at r = run_.row(i);
+  static int cmp_prefix(const run &R, uint64_t i, const std::vector<std::string_view> &e) {
+    detail::row_at r = R.row(i);
     for (size_t c = 0; c < e.size(); ++c) { int k = r.key(c).compare(e[c]); if (k) return k; }
     return 0;
-  }
-  bool find(detail::row_at e, uint64_t &at) const {
-    uint64_t a = 0, b = run_.size();
-    while (a < b) {
-      uint64_t h = a + (b - a) / 2; int k = detail::cmp_rows(run_.row(h), e);
-      if (k == 0) { at = h; return true; }
-      if (k < 0) a = h + 1; else b = h;
-    }
-    return false;
   }
 
   struct part { size_t col = 0; uint64_t b = 0, e = 0; }; // col 0: rows [b,e) of the run; col c: entries [b,e) of column c's list
   struct plan { bool full = false, exact = false; std::vector<part> parts; uint64_t cost() const { uint64_t s = 0; for (auto &p : parts) s += p.e - p.b; return s; } };
 
   // Rows [b,e) whose columns 0..k-1 equal eq and whose column k lies in r (r may be null: no condition on column k).
-  part prefix_part(const std::vector<std::string_view> &eq, const expr *r) const {
+  static part prefix_part(const run &R, const std::vector<std::string_view> &eq, const expr *r) {
     auto lower = [&](std::vector<std::string_view> probe, bool strict) { // first row with prefix > probe (strict) or >= probe
-      uint64_t a = 0, b = run_.size();
-      while (a < b) { uint64_t h = a + (b - a) / 2; int k = cmp_prefix(h, probe); if (k < 0 || (strict && k == 0)) a = h + 1; else b = h; }
+      uint64_t a = 0, b = R.size();
+      while (a < b) { uint64_t h = a + (b - a) / 2; int k = cmp_prefix(R, h, probe); if (k < 0 || (strict && k == 0)) a = h + 1; else b = h; }
       return a;
     };
     std::vector<std::string_view> lo = eq, hi = eq; bool lo_strict = false, hi_strict = true;
     if (r) { lo.push_back(r->lo); lo_strict = !r->lo_in; hi.push_back(r->hi); hi_strict = r->hi_in; }
     part p; p.col = 0; p.b = lower(lo, lo_strict); p.e = std::max(p.b, lower(hi, hi_strict)); return p;
   }
-  part column_part(const expr &r) const {
-    const uint32_t *l = run_.index(r.col); uint64_t n = run_.index_size(r.col);
+  static part column_part(const run &R, const expr &r) {
+    const uint32_t *l = R.index(r.col); uint64_t n = R.index_size(r.col);
     auto lower = [&](std::string_view v, bool strict) {
       uint64_t a = 0, b = n;
-      while (a < b) { uint64_t h = a + (b - a) / 2; int k = run_.key(l[h], r.col).compare(v); if (k < 0 || (strict && k == 0)) a = h + 1; else b = h; }
+      while (a < b) { uint64_t h = a + (b - a) / 2; int k = R.key(l[h], r.col).compare(v); if (k < 0 || (strict && k == 0)) a = h + 1; else b = h; }
       return a;
     };
     part p; p.col = r.col; p.b = lower(r.lo, !r.lo_in); p.e = std::max(p.b, lower(r.hi, r.hi_in)); return p;
   }
-  plan make_plan(const expr &n) const {
+  static plan make_plan(const run &R, const expr &n) {
     plan p;
     switch (n.kind) {
     case expr::TRUE_: p.full = p.exact = true; return p;
     case expr::FALSE_: p.exact = true; return p;
     case expr::RANGE: {
-      if (n.col == 0) p.parts.push_back(prefix_part({}, &n)); else if (n.col < run_.ncols()) p.parts.push_back(column_part(n));
+      if (n.col == 0) p.parts.push_back(prefix_part(R, {}, &n)); else if (n.col < R.ncols()) p.parts.push_back(column_part(R, n));
       p.exact = true; return p;
     }
     case expr::OR: {
       p.exact = true;
       for (const auto &s : n.sub) {
-        plan q = make_plan(s); if (q.full) { plan f; f.full = true; f.exact = false; return f; }
+        plan q = make_plan(R, s); if (q.full) { plan f; f.full = true; f.exact = false; return f; }
         p.exact = p.exact && q.exact; for (auto &x : q.parts) p.parts.push_back(x);
       }
       return p;
@@ -646,11 +1034,11 @@ private:
         last = r; break;
       }
       plan best; best.full = true;
-      if (used) { best.full = false; best.parts.push_back(prefix_part(eq, last)); best.exact = used == n.sub.size(); }
+      if (used) { best.full = false; best.parts.push_back(prefix_part(R, eq, last)); best.exact = used == n.sub.size(); }
       for (const auto &s : n.sub) {
         if (s.kind == expr::RANGE && s.col == 0) continue;
-        plan q; if (s.kind == expr::RANGE) { if (s.col >= run_.ncols()) { q.exact = true; } else q.parts.push_back(column_part(s)); }
-        else if (s.kind == expr::OR) q = make_plan(s); else continue;
+        plan q; if (s.kind == expr::RANGE) { if (s.col >= R.ncols()) { q.exact = true; } else q.parts.push_back(column_part(R, s)); }
+        else if (s.kind == expr::OR) q = make_plan(R, s); else continue;
         if (q.full) continue;
         q.exact = false; // the AND has other conditions (simplify leaves at least two), so its rows are tested
         if (best.full || q.cost() < best.cost()) best = std::move(q);

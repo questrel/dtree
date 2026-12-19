@@ -1,7 +1,7 @@
 // ctreetest: ctree against a brute-force reference. The reference works on the values themselves (numbers as long double, which
 // holds every int64 and double exactly on x86-64; text as bytes) with three-valued logic, and keeps the rows in a std::map, so it
 // shares nothing with ctree's keys, normal form or planner.
-// usage: ctreetest [ROUNDS] [SEED] [DIR] [file]   with "file", the table lives in DIR/ctreetest.ctree (shared_memory_allocator) and is
+// usage: ctreetest [ROUNDS] [SEED] [DIR] [file [process]]   with "file", the table lives in DIR/ctreetest.ctree (shared_memory_allocator) and is
 // closed and opened again (sometimes read-only) between rounds; otherwise it is in memory
 #include "ctree.h"
 #include <cmath>
@@ -132,42 +132,66 @@ int main(int c, char **v) {
     printf("random numbers: %ld wrong; key lengths", kb); for (int i = 2; i < 12; ++i) printf(" %d:%zu", i, len[i]); printf("\n"); bad += kb; }
   printf("keys: %ld wrong\n", bad);
   // 2. tables
-  bool in_file = c > 4 && string(v[4]) == "file"; remove(file.c_str());
-  std::unique_ptr<table> t(in_file ? new table(file) : new table()); std::map<string, table::row> ref; long reopened = 0, ro = 0;
+  bool in_file = c > 4 && string(v[4]) == "file"; remove(file.c_str()); remove((file + "-readers").c_str());
+  durability dur = c > 5 && string(v[5]) == "process" ? durability::process : durability::full;
+  std::unique_ptr<table> t(in_file ? new table(file, false, dur) : new table()); std::map<string, table::row> ref; long reopened = 0, ro = 0;
+  long txs = 0, rolled = 0, snaps = 0, snapq = 0;
+  // A query checked against a reference: the table's search, count and explain, or a snapshot's.
+  auto check = [&](auto &src, const std::map<string, table::row> &r0, int round, int qi) {
+    rq q = rand_q(0); expr e = to_expr(q); ++queries;
+    std::set<string> want, got; long dups = 0;
+    for (const auto &[k, r] : r0) if (ref_eval(q, r) == T) want.insert(k);
+    src.search(e, [&](const table::row_ref &r) {
+      if (!got.insert(rrepr(r.values())).second) ++dups;
+      for (size_t c = 0; c < r.size(); ++c) { value x = norm(r[c]); int64_t want_i = x.index() == 1 ? std::get<1>(x) : -77; if (r.integer(c, -77) != want_i) ++dups; } });
+    size_t n = src.count(e);
+    string how = src.explain(e); exact += how.find("exact") != string::npos; scans += how.find("full") != string::npos;
+    if ((want != got || dups || n != want.size()) && bad++ < 10) {
+      printf("round %d query %d: want %zu got %zu dups %ld count %zu (%s)\n", round, qi, want.size(), got.size(), dups, n, how.c_str());
+      for (auto &k : want) if (!got.count(k)) printf("  missing %s\n", k.c_str());
+      for (auto &k : got) if (!want.count(k)) printf("  extra %s\n", k.c_str());
+    }
+  };
   for (int round = 0; round < rounds; ++round) {
-    if (in_file && ro_open(*t)) { t.reset(); t.reset(new table(file)); } // close first: one mapping of the file at a time
+    if (in_file && ro_open(*t)) { t.reset(); t.reset(new table(file, false, dur)); } // close first: one mapping of the file at a time
+    // Sometimes a snapshot first: whatever happens in this round, it must still show the table as it is now.
+    std::unique_ptr<table::snapshot> snap; std::map<string, table::row> snap_ref;
+    if (pick(4) == 0) { snap.reset(new table::snapshot(t->snap())); snap_ref = ref; ++snaps; }
+    // Sometimes the round's changes are one transaction, committed or rolled back.
+    std::unique_ptr<table::transaction> tx; std::map<string, table::row> before;
+    if (pick(3) == 0) { tx.reset(new table::transaction(t->begin())); before = ref; ++txs; }
     size_t ops = 1 + pick(300);
     for (size_t i = 0; i < ops; ++i) {
       table::row r = rand_row(); string k = rrepr(r);
       if (pick(4)) { bool did = t->insert(r); if (did != !ref.count(k) && bad++ < 10) printf("insert %s said %d\n", k.c_str(), did); ref.emplace(k, trim(r)); }
       else { bool did = t->erase(r); if (did != (ref.count(k) > 0) && bad++ < 10) printf("erase %s said %d\n", k.c_str(), did); ref.erase(k); }
     }
+    if (tx) {
+      if (pick(5) == 0) t->merge(); // a merge inside the transaction
+      if (t->size() != ref.size() && bad++ < 10) printf("round %d: size %zu in the transaction, reference %zu\n", round, t->size(), ref.size());
+      if (pick(3) == 0) { tx->rollback(); ref = before; ++rolled; } else tx->commit();
+      tx.reset();
+    }
+    if (snap) {
+      if (snap->size() != snap_ref.size() && bad++ < 10) printf("round %d: snapshot size %zu, reference %zu\n", round, snap->size(), snap_ref.size());
+      for (int qi = 0; qi < 20; ++qi) { check(*snap, snap_ref, round, -1 - qi); ++snapq; }
+    }
     switch (pick(6)) {
     case 0: t->merge(); break;
-    case 1: if (in_file) { t.reset(); ++reopened; if (pick(3) == 0) { ++ro; t.reset(new table(file, true)); } else t.reset(new table(file)); } break;
+    case 1: if (in_file) { snap.reset(); t.reset(); ++reopened; if (pick(3) == 0) { ++ro; t.reset(new table(file, true)); } else t.reset(new table(file, false, dur)); } break;
     case 2: { std::vector<table::erow> rows; for (int i = 0; i < 50; ++i) { table::row r = rand_row(); ref.emplace(rrepr(r), trim(r)); rows.push_back(table::encode(r)); }
       t->bulk_load(rows); break; }
     default: break;
     }
     if (t->size() != ref.size() && bad++ < 10) printf("round %d: size %zu, reference %zu\n", round, t->size(), ref.size());
-    for (int qi = 0; qi < 100; ++qi) {
-      rq q = rand_q(0); expr e = to_expr(q); ++queries;
-      std::set<string> want, got; long dups = 0;
-      for (const auto &[k, r] : ref) if (ref_eval(q, r) == T) want.insert(k);
-      t->search(e, [&](const table::row_ref &r) {
-        if (!got.insert(rrepr(r.values())).second) ++dups;
-        for (size_t c = 0; c < r.size(); ++c) { value x = norm(r[c]); int64_t want_i = x.index() == 1 ? std::get<1>(x) : -77; if (r.integer(c, -77) != want_i) ++dups; } });
-      size_t n = t->count(e);
-      string how = t->explain(e); exact += how.find("exact") != string::npos; scans += how.find("full") != string::npos;
-      if ((want != got || dups || n != want.size()) && bad++ < 10) {
-        printf("round %d query %d: want %zu got %zu dups %ld count %zu (%s)\n", round, qi, want.size(), got.size(), dups, n, how.c_str());
-        for (auto &k : want) if (!got.count(k)) printf("  missing %s\n", k.c_str());
-        for (auto &k : got) if (!want.count(k)) printf("  extra %s\n", k.c_str());
-      }
+    for (int qi = 0; qi < 100; ++qi) check(*t, ref, round, qi);
+    if (snap) { // the snapshot outlived the round's queries and the change of table state; it still shows the old rows
+      for (int qi = 0; qi < 5; ++qi) { check(*snap, snap_ref, round, -100 - qi); ++snapq; }
+      snap.reset();
     }
   }
-  printf("%s, reopened %ld times (%ld read-only)\n", in_file ? "in a file" : "in memory", reopened, ro);
+  printf("%s, reopened %ld times (%ld read-only); %ld transactions (%ld rolled back), %ld snapshots (%ld queries)\n", in_file ? "in a file" : "in memory", reopened, ro, txs, rolled, snaps, snapq);
   printf("tables: %d rounds, %ld queries (%ld exact plans, %ld full scans), %zu rows at the end, %ld wrong\n", rounds, queries, exact, scans, t->size(), bad);
-  t.reset(); remove(file.c_str());
+  t.reset(); remove(file.c_str()); remove((file + "-readers").c_str());
   return bad != 0;
 }

@@ -79,18 +79,43 @@ There are no pointers inside the run, only offsets from its start.
 
 ### Other blocks
 
-- **Deleted rows:** one bit per row of the run, set by `erase` until the next merge.
-- **The insert buffer:** records of `u32 live` followed by a row, appended. On opening, a hash map of the live buffered rows is
-  rebuilt in memory; it is used to refuse duplicates.
-- **The state record:** "CTREE003", plus a pointer and a size for each block above. In a file, it is the allocator's root.
+- **The change buffer:** records of `u32 kind` (1 insert, 2 erase) followed by a row, only ever appended. Each process that reads
+  a commit applies its records to a view in memory: a deleted-row bitmap over the run and a hash map of the live buffered rows
+  (used to refuse duplicates). A view is kept up to date by applying only the records added since, and rebuilt when the run changes.
+- **Blocks waiting to be freed:** a list of (block, size, the first commit that no longer uses it), for blocks older readers may
+  still be reading.
+- **The meta block:** "CTREE005" and two commit records. A commit record holds the commit number, the run's epoch, and a pointer
+  and a size for the run, the buffer (capacity, bytes used, records) and the waiting list, then a 64-bit checksum of all of it. In
+  a file, the meta block is the allocator's root.
 
 ### In a file
 
 Every block is allocated with `shared_memory_allocator<char>`, which maps the file at the same address in every process.
-- Opening a table maps the file and reads nothing.
-- Every change is written into the file as it happens.
-- The allocator's `close()` fsyncs the file when the table is destroyed.
+- Opening a table maps the file and reads nothing but the meta block.
 - `table(path, true)` maps the file privately and refuses changes.
+- Each handle takes a slot in `PATH-readers` (256 slots of 64 bytes), owned through an open-file-description lock on the slot's
+  byte, so the kernel frees it when the process dies.
+
+### Transactions and crashes
+
+- **Nothing a commit points to changes.** A merge writes a new run and starts a new buffer; an insert or erase appends a record
+  past the buffer's used bytes (or copies the buffer to a bigger block); a changed waiting list is written as a new block. So the
+  state a commit names is never touched afterwards.
+- **A commit** is one commit record, written to slot `seq % 2`, the slot the previous commit did not use. The table is the newer
+  of the two records whose checksum holds. With `durability::full` (the default) the data is flushed (fdatasync) before the record
+  is written and again after it, so the commit has reached the disk when `commit()` returns. With `durability::process` there is
+  no flush: a killed process loses nothing committed, a power loss may lose the last commits but never leaves a damaged table.
+- **A crash, of either kind,** leaves the last whole commit record. A record torn by the crash fails its checksum. Blocks a
+  crashed transaction allocated, and the allocator's free lists (which live inside free blocks and in the allocator's header,
+  written without care for crashes), are rebuilt at the start of every write transaction: under the write lock, the free lists
+  become every region of the file less the blocks the newest commit names, split in halves as the allocator splits. Regions a
+  crashed process added to the file are mapped (and given their bytes, if the file growth was lost) first.
+- **One write transaction at a time** per file: `begin()` takes the allocator's file lock and keeps it until commit or rollback.
+  A change made outside a transaction is a transaction of its own.
+- **Readers take no lock.** A read pins the newest commit (in the handle's reader slot: the oldest commit it is reading), then
+  checks that it is still the newest. A writer moves a block the new commit no longer uses to the waiting list, marked with the
+  new commit's number, and frees it at a later commit only when no reader slot shows an older commit. `snap()` returns a snapshot
+  fixed at one commit; it holds its pin until destroyed.
 
 ## 4. How a search runs
 
@@ -123,17 +148,20 @@ Every block is allocated with `shared_memory_allocator<char>`, which maps the fi
 
 ## 5. Changes
 
+All changes go into the open write transaction (see 3, Transactions and crashes).
 - **insert:**
-  - If the row is in the run and marked deleted, the mark is cleared.
-  - If it is in the run or in the buffer, the insert is refused.
-  - Otherwise the row is appended to the buffer.
-  - When the buffer holds more than max(4096, rows/16) rows, it is merged. That is amortized O(log n) work per insert.
-- **erase:** sets the row's deleted bit in the run, or marks its buffer record dead.
+  - If the row is in the run and erased, or not there at all, an insert record is appended to the buffer.
+  - If it is live in the run or in the buffer, the insert is refused.
+  - When the buffer holds more than max(4096, rows/16) records, it is merged. That is amortized O(log n) work per change.
+- **erase:** appends an erase record, if the row is live.
 - **merge:**
-  1. Sorts the buffer and merges it with the live rows of the run, as views into the old blocks.
-  2. Lays out and writes a new run block, builds the column lists inside it, and allocates a new zeroed deleted-row bitmap.
-  3. Empties the buffer, then frees the old run and bitmap.
+  1. Sorts the buffer's live rows and merges them with the live rows of the run, as views into the old blocks.
+  2. Lays out and writes a new run block and builds the column lists inside it.
+  3. Starts an empty buffer. The old run and buffer go to the waiting list when the transaction commits (or are freed at once if
+     the transaction made them).
 - **bulk_load:** the same as merge, for many rows at once (sort, unique, build).
+- **commit / rollback:** see 3. A rollback frees every block the transaction made and returns the handle's view to the commit
+  the transaction started from.
 
 ## 6. Compared with dtree
 
@@ -146,8 +174,9 @@ Every block is allocated with `shared_memory_allocator<char>`, which maps the fi
 | Equal or range query on column 0 | descend the tree, then read leaves | two binary searches, then a contiguous stretch |
 | Splits | learned from queries (split_leaf) | none needed: the run and the lists are fully sorted |
 | Duplicates | removed while searching | refused on insert |
-| Mapped file | shared_memory_allocator: the map, vertices, vectors and strings are made in the file, one allocation each | shared_memory_allocator: a few large blocks (run, bitmap, buffer, state); opening maps them |
+| Mapped file | shared_memory_allocator: the map, vertices, vectors and strings are made in the file, one allocation each | shared_memory_allocator: a few large blocks (run, change buffer, meta block); opening maps them |
 | Inserts | into a leaf, any time | into a buffer, merged in batches |
+| Transactions and crashes | none; a crash during a change can damage the file | atomic commits, crash-safe (process kill or power loss), readers in other processes with snapshots |
 
 dtree can hold intervals as row values and grows its splits from samples of past queries. ctree does neither: its values are
 points, and its indexes are complete from the start.
@@ -163,6 +192,22 @@ points, and its indexes are complete from the start.
     size (ints against doubles, equal values among them), 0 wrong.
   - Tables: 300 rounds × 3 seeds in memory and 300 × 3 in a file (90,000 queries each way), 0 wrong; shorter runs on
     other seeds, 0 wrong.
+  - Transactions (19 Dec, `cttx.sh` on nuc13): ctreetest now runs a third of its rounds as one transaction (a third of those rolled
+    back, the reference restored) and holds a snapshot across a quarter of them. 300 rounds × 3 seeds in memory, in a file with
+    durability::full and in a file with durability::process: about 95,000 queries each way, about 300 transactions (about 110
+    rolled back), about 215 snapshots (5,200 snapshot queries), 0 wrong.
+- **Crashes** (`ctree/ctcrash.cpp`; after each crash the table is opened, checked, changed in five transactions with merges,
+  closed, opened and checked again):
+  - kill: a child changing the table in random transactions (single changes, bulk loads, merges, rollbacks) is killed with
+    SIGKILL at a random moment. 500 crashes: 427 tables were the last commit, 73 the commit under way, 0 wrong.
+  - power: the file the next process opens is the last flushed image plus, for each 512-byte sector written since, the new or
+    the old bytes at random, and the old or new file length. 500 crashes (236 at a flush, before or after it; 264 between
+    changes): 418 last commit, 82 the commit under way, 0 wrong.
+  - readers: 4 reader processes (two read-only) took 2,896 snapshots and 2,896 searches while a writer made 3,696 commits
+    (1,245 with a merge) in 60 s: 0 snapshots changed or held duplicates, 0 were not a committed state. One process was paused
+    by nuc13's load governor for 60 s during the run; a reader that stalls keeps every block retired after its commit, so 1,022
+    blocks were waiting at the end and the file had grown to 2.1 GB; once the readers had left, 2 were waiting. The file never
+    shrinks; its free space is reused.
 - **Speed:** our full-text search on 100,000 records (2,722,059 rows of (word, record)), the same 15 queries as the dtree tests,
   pinned to nuc13's P-cores, nuc13 at load 20 (so timings vary by about 30% from run to run), four runs. All answers are the same as
   our index's.
@@ -178,7 +223,11 @@ points, and its indexes are complete from the start.
   | dtree speed5, sorted leaves, record numbers as plain text, as before (same load) | 20 to 25 ms |
   | dtree before the speed work | 747 ms |
 
-  - Opening the 135 MB file: 0.04 to 0.05 ms.
+  - With transactions (19 Dec, four runs each, same load): in memory 1.65 to 1.76 ms against 1.55 to 1.64 ms before; mapped
+    file, first pass 2.27 to 2.51 ms against 2.54 to 2.71 ms, repeat 1.34 to 1.88 ms against 1.60 to 1.80 ms; all answers the
+    same as our index's, and every row read back from the file identical. So no measurable cost to searches, within the noise.
+  - Opening the 135 MB file: 0.04 to 0.05 ms; with transactions 0.23 to 0.29 ms (the reader slot: open, lock and map
+    PATH-readers).
   - Building with bulk_load: 4.0 to 5.2 s, of which encoding takes 0.6 to 0.8 s (1.0 s with 17-byte number keys).
   - Memory while building: +420 MB, against +707 MB with the first version's keys and rows.
   - Reading every row back from the file matched our index: 2,722,059 rows, identical.
@@ -186,11 +235,14 @@ points, and its indexes are complete from the start.
     36 + 8 in the first version. Per returned row, a word lookup costs about 6 ns (ctree/ctlook.cpp); our index decodes a posting
     in about 1 ns. What is left is the per-row work (the callback and decoding the number), not memory traffic: the first compact
     version read half the bytes and was 50% slower, because it walked a varint header on every row.
+
 ## 8. Building
 
 ```
 g++ -O2 -std=c++17 -iquote qtl -o ctreetest ctree/ctreetest.cpp     # -iquote, not -I: qtl's own headers must not hide the standard ones
-./ctreetest 300 11 /tmp file                                   # rounds, seed, directory for the table file, "file" or in memory
+./ctreetest 300 11 /tmp file                                   # rounds, seed, directory for the table file, "file" or in memory ("file process": durability::process)
+g++ -O2 -std=c++17 -iquote qtl -o ctcrash ctree/ctcrash.cpp
+./ctcrash kill 500 21 /tmp; ./ctcrash power 500 22 /tmp; ./ctcrash readers 60 23 /tmp
 ```
 
 ## 9. Plan
@@ -203,7 +255,7 @@ g++ -O2 -std=c++17 -iquote qtl -o ctreetest ctree/ctreetest.cpp     # -iquote, n
    - a batch read for exact stretches: hand the caller a run of rows at once instead of one callback per row;
    - a column-0 directory: each distinct column-0 key stored once, with its run of rows, as our index's word list does;
    - multi-column ordering of results (return rows ordered by any column without sorting, from that column's list);
-   - a crash-safe merge: write the new run, then switch the root's pointers in one store, and keep the old blocks until then;
-   - merging in the background with readers on the old run;
+   - done 19 Dec: transactions, crash safety (process kill and power loss) and readers in other processes (section 3);
+   - merging in a background transaction (readers already stay on the old run until the commit);
    - more than 2^32 rows per run (u64 row numbers);
    - joins, using the column lists as sorted inputs to a merge join.
