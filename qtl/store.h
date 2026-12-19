@@ -2072,7 +2072,7 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
       TRACE(std::cerr << "!=" << !v << '\n';)
       //    if( !v ){ co_return; };
     if( v->is_leaf() ){
-      co_yield search_leaf(l,p,e,ds);
+      co_yield search_leaf(l,p,e,ds,v); // speed5: the vertex just found, not a second lookup by path
     }else{
       if( ds && !ds->dag ){ size_t n=0; for( const auto &s:v->divs() ){ n += !s.div().empty(); } if( n>1 ){ ds->dag=true; } }
       TRACE(std::cerr <<  qtl::type_name<decltype(*v)>() << "\n"; )
@@ -2175,6 +2175,11 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
   // fast_rows: 0 off, 1 on, 2 on and every fast result checked against the general evaluator (disagreements in fast_mismatch).
   static inline int fast_rows = 1;
   static inline long fast_used = 0, fast_fallback = 0, fast_mismatch = 0;
+  // Leaf reads (speed5). leaf_exact: 0 off, 1 on. When the fast predicate is exact on column 0 (see fast_exact0), a row inside the
+  // stretch fast_range0 found satisfies it whenever its column 0 is present and not null, so it is not tested again (leaf_exact_rows).
+  // With fast_rows == 2 such rows are still checked with the general evaluator, and a disagreement counts in fast_mismatch.
+  static inline int leaf_exact = 1;
+  static inline long leaf_exact_rows = 0;
   struct fastpred{
     int kind = 0;               // 0 comparison, 1 and, 2 or
     qtl::op o{};
@@ -2251,6 +2256,16 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
     case qtl::op::greater: return {upper(f.v), n};
     case qtl::op::greater_equal: return {lower(f.v), n};
     default: return {0,n};
+    }
+  }
+  // True when fast_range0's stretch is exactly the rows that satisfy f, apart from rows whose column 0 is missing or null: a single
+  // comparison on column 0 other than !=, or an AND of such. (An OR takes the hull, and != or another column leaves the stretch open.)
+  static bool fast_exact0(const fastpred &f){
+    if( f.kind == 1 ){ for( const auto &s:f.sub ){ if( !fast_exact0(s) ){ return false; } } return !f.sub.empty(); }
+    if( f.kind != 0 || f.col != 0 ){ return false; }
+    switch( f.o ){
+    case qtl::op::equal_to: case qtl::op::less: case qtl::op::less_equal: case qtl::op::greater: case qtl::op::greater_equal: return true;
+    default: return false;
     }
   }
   // Fast vertex test (speed3). search_vertex tested every child against the range form of the query with the general interval
@@ -2331,16 +2346,22 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
     }
     return ds->fp.get();
   }
-  static recursive_generator<qtl::row> search_leaf(const lattice &l, path p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, dedup_state *ds=nullptr){
+  static recursive_generator<qtl::row> search_leaf(const lattice &l, path p, const qtl::optexpr<qtl::basic_interval<lex::scalar, void>, qtl::intvec<>> &e, dedup_state *ds=nullptr, qtl::counted_ptr<vertex> v={}){
     TRACE(std::cerr << __PRETTY_FUNCTION__ << "(" << p << ") " << __LINE__ << '\n'; )
-      auto v = (*(l.m))[p];
+      if( !v ){ v = (*(l.m))[p]; }
       // By reference (speed branch): copying the whole leaf for every search cost as much as testing it. `v` holds the vertex
       // for the life of this frame; the leaf must not be changed while a query is reading it (split_leaf below runs after the loop).
       if( ds ){ if( !ds->leaves.insert((const void*)&*v).second ){ co_return; } ds->keep.push_back(v); }
       const auto &r = v->log();
       std::unordered_multimap<size_t,size_t> here; // unsorted leaf: rows of this leaf already returned, hash -> index in r
       sample<row> pass, fail;
-      fastpred fp; const bool fast = fast_rows && e.has_value() && fast_compile(e.value(), fp);
+      // speed5: the fast predicate is compiled once per search and kept in dedup_state, not compiled again for every leaf.
+      fastpred own; const fastpred *fpp = nullptr;
+      if( fast_rows && e.has_value() ){
+        if( ds ){ if( !ds->fp_tried ){ ds->fp_tried = true; auto f = std::make_shared<fastpred>(); if( fast_compile(e.value(), *f) ){ ds->fp = f; } } fpp = ds->fp.get(); }
+        else if( fast_compile(e.value(), own) ){ fpp = &own; }
+      }
+      const bool fast = fpp != nullptr; const fastpred &fp = fast ? *fpp : own;
       // The stretches of the leaf to read. Unsorted: all of it. Sorted (sort_leaves()): with a fast predicate, the stretch where column 0
       // can satisfy it, found by two binary searches; otherwise the leaf is halved and stretches whose column-0 range the query rules
       // out are skipped. Pinned columns are left out of stored rows, so a leaf under a pinned path is read whole.
@@ -2365,13 +2386,18 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
         }
       }
       size_t last = (size_t)-1; // sorted leaf: the row last returned (equal rows are next to each other)
+      const bool exact = sorted_read && fast && leaf_exact && fast_exact0(fp); // speed5: rows in the stretch need no test
       for( auto [sa,sb] : spans ) for( size_t idx=sa; idx<sb; ++idx ){
         const auto &i = r[idx];
 	TRACE(std::cerr << "i = " << i << "\n"; );
 	//	TRACE(std::cerr << "path(),i) = " << (path(),i) << "\n"; );
 	++traversal_stats::leaf_rows_evaluated;
 	kleen k;
-	std::optional<bool> fr; if( fast ){ fr = fast_eval(fp, i); }
+	std::optional<bool> fr;
+	if( exact && i.size() && !i[0].is_null() ){
+	  fr = true; ++leaf_exact_rows;
+	  if( fast_rows == 2 && (path(),i).satisfies(e) != kleen::T ){ ++fast_mismatch; fr.reset(); }
+	}else if( fast ){ fr = fast_eval(fp, i); }
 	if( fr ){
 	  ++fast_used; k = *fr ? kleen::T : kleen::F;
 	  if( fast_rows == 2 && (path(),i).satisfies(e) != k ){ ++fast_mismatch; k = (path(),i).satisfies(e); }
@@ -2381,7 +2407,7 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
 	}
 	if( k == kleen::T ){
 	  ++traversal_stats::rows_yielded;
-	  pass.push_back(i);
+	  if( !sorted_read ){ pass.push_back(i); } // speed5: the samples only feed split_leaf, which a sorted read skips
 	  TRACE( std::cerr<< "co_yield i\n"; )
 	  bool dup=false;
 	  if( ds ){
@@ -2393,7 +2419,7 @@ friend std::ostream& operator<<(std::ostream& os, const std::pair<T0,T1>& obj){
 	  // The caller must not change it, and it is valid until the search goes on to the next row.
 	  if( !dup ){ co_yield const_cast<row&>(i); }
 	}else{
-	  fail.push_back(i);
+	  if( !sorted_read ){ fail.push_back(i); }
 	  TRACE(std::cerr << "fail(" << i << ")" << '\n';)
         }
       }
